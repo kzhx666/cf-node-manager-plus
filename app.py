@@ -528,29 +528,80 @@ def extract_speedtest_ips(content, limit=0):
     return candidates
 
 SMART_REGION_MAP = {
-    r"(?i)(美国|美|States|America|\bUS\b|\bUSA\b|洛杉矶|硅谷|西雅图|芝加哥|纽约|达拉斯|圣何塞|凤凰城|波特兰|LAX|SJC|SEA|ORD|JFK|DFW|PHX)": "🇺🇸 美国",
-    r"(?i)(香港|港|HongKong|Hong Kong|\bHK\b|\bHKG\b)": "🇭🇰 香港",
-    r"(?i)(日本|日|Japan|\bJP\b|\bJPN\b|东京|大阪|TYO|OSA)": "🇯🇵 日本",
-    r"(?i)(新加坡|新|Singapore|\bSG\b|\bSGP\b|狮城|SIN)": "🇸🇬 新加坡",
-    r"(?i)(台湾|台|Taiwan|\bTW\b|\bTWN\b|台北|TPE)": "🇹🇼 台湾",
-    r"(?i)(韩国|韩|Korea|\bKR\b|\bKOR\b|首尔|ICN|SEL)": "🇰🇷 韩国",
-    r"(?i)(英国|英|United Kingdom|\bUK\b|\bGB\b|伦敦|LHR|LON)": "🇬🇧 英国",
-    r"(?i)(德国|德|Germany|\bDE\b|\bDEU\b|法兰克福|FRA)": "🇩🇪 德国",
-    r"(?i)(法国|法|France|\bFR\b|\bFRA\b|巴黎|CDG)": "🇫🇷 法国",
-    r"(?i)(俄罗斯|俄|Russia|\bRU\b|\bRUS\b|莫斯科|SVO)": "🇷🇺 俄罗斯",
-    r"(?i)(加拿大|加|Canada|\bCA\b|\bCAN\b|温哥华|多伦多|YVR|YYZ)": "🇨🇦 加拿大",
-    r"(?i)(澳大利亚|澳洲|澳|Australia|\bAU\b|\bAUS\b|悉尼|墨尔本|SYD|MEL)": "🇦🇺 澳大利亚",
-    r"(?i)(印度|印|India|\bIN\b|\bIND\b|孟买|BOM)": "🇮🇳 印度",
-    r"(?i)(荷兰|荷|Netherlands|\bNL\b|\bNLD\b|阿姆斯特丹|AMS)": "🇳🇱 荷兰",
-    r"(?i)(土耳其|土|Turkey|\bTR\b|\bTUR\b|伊斯坦布尔|IST)": "🇹🇷 土耳其",
-    r"(?i)(巴西|巴|Brazil|\bBR\b|\bBRA\b|圣保罗|GRU)": "🇧🇷 巴西",
-    r"(?i)(阿根廷|Argentina|\bAR\b|\bARG\b)": "🇦🇷 阿根廷",
-    r"(?i)(越南|Vietnam|\bVN\b|\bVNM\b|河内|胡志明|SGN|HAN)": "🇻🇳 越南",
-    r"(?i)(泰国|泰|Thailand|\bTH\b|\bTHA\b|曼谷|BKK)": "🇹🇭 泰国",
-    r"(?i)(菲律宾|Philippines|\bPH\b|\bPHL\b|马尼拉|MNL)": "🇵🇭 菲律宾",
-    r"(?i)(马来西亚|大马|Malaysia|\bMY\b|\bMYS\b|吉隆坡|KUL)": "🇲🇾 马来西亚",
-    r"(?i)(芬兰|芬蘭|Finland|\bFI\b|\bFIN\b|赫尔辛基|HEL)": "🇫🇮 芬兰",
-    r"(?i)(印度尼西亚|印尼|Indonesia|\bID\b|\bIDN\b|雅加达|CGK)": "🇮🇩 印尼",
+    r"中国|大陆|China|\bCN\b|\bCHN\b|北京|上海|广州|深圳|PEK|SHA|CAN": "🇨🇳 中国",
+    r"香港|HongKong|Hong Kong|\bHK\b|\bHKG\b|HKG": "🇭🇰 香港",
+    r"台湾|Taiwan|\bTW\b|\bTWN\b|台北|TPE": "🇹🇼 台湾",
+    r"澳门|Macau|Macao|\bMO\b|MFM": "🇲🇴 澳门",
+    r"日本|Japan|\bJP\b|\bJPN\b|东京|大阪|TYO|OSA|NRT|HND": "🇯🇵 日本",
+    r"韩国|Korea|\bKR\b|\bKOR\b|首尔|ICN|SEL": "🇰🇷 韩国",
+    r"新加坡|Singapore|\bSG\b|\bSGP\b|狮城|SIN": "🇸🇬 新加坡",
+    r"印度|India|\bIN\b|\bIND\b|孟买|新德里|BOM|DEL": "🇮🇳 印度",
+    r"印尼|印度尼西亚|Indonesia|\bID\b|\bIDN\b|雅加达|CGK": "🇮🇩 印尼",
+    r"泰国|Thailand|\bTH\b|\bTHA\b|曼谷|BKK": "🇹🇭 泰国",
+    r"越南|Vietnam|\bVN\b|\bVNM\b|河内|胡志明|SGN|HAN": "🇻🇳 越南",
+    r"菲律宾|Philippines|\bPH\b|\bPHL\b|马尼拉|MNL": "🇵🇭 菲律宾",
+    r"马来西亚|大马|Malaysia|\bMY\b|\bMYS\b|吉隆坡|KUL": "🇲🇾 马来西亚",
+    r"土耳其|Turkey|\bTR\b|\bTUR\b|伊斯坦布尔|IST": "🇹🇷 土耳其",
+    r"阿联酋|迪拜|UAE|Dubai|\bAE\b|DXB": "🇦🇪 阿联酋",
+    r"以色列|Israel|\bIL\b|特拉维夫|TLV": "🇮🇱 以色列",
+    r"沙特|Saudi|\bSA\b|利雅得|RUH": "🇸🇦 沙特",
+    r"巴基斯坦|Pakistan|\bPK\b|KHI": "🇵🇰 巴基斯坦",
+    r"孟加拉|Bangladesh|\bBD\b|DAC": "🇧🇩 孟加拉",
+    r"斯里兰卡|Sri Lanka|\bLK\b|CMB": "🇱🇰 斯里兰卡",
+    r"缅甸|Myanmar|\bMM\b|RGN": "🇲🇲 缅甸",
+    r"柬埔寨|Cambodia|\bKH\b|PNH": "🇰🇭 柬埔寨",
+    r"尼泊尔|Nepal|\bNP\b|KTM": "🇳🇵 尼泊尔",
+    r"哈萨克斯坦|Kazakhstan|\bKZ\b|ALA": "🇰🇿 哈萨克斯坦",
+    r"蒙古|Mongolia|\bMN\b|ULN": "🇲🇳 蒙古",
+    r"英国|United Kingdom|\bUK\b|\bGB\b|伦敦|LHR|LON": "🇬🇧 英国",
+    r"德国|Germany|\bDE\b|\bDEU\b|法兰克福|FRA": "🇩🇪 德国",
+    r"法国|France|\bFR\b|\bFRA\b|巴黎|CDG": "🇫🇷 法国",
+    r"荷兰|Netherlands|\bNL\b|\bNLD\b|阿姆斯特丹|AMS": "🇳🇱 荷兰",
+    r"瑞士|Switzerland|Swiss|\bCH\b|\bCHE\b|苏黎世|日内瓦|ZRH|GVA": "🇨🇭 瑞士",
+    r"瑞典|Sweden|\bSE\b|\bSWE\b|斯德哥尔摩|ARN": "🇸🇪 瑞典",
+    r"意大利|Italy|\bIT\b|\bITA\b|米兰|罗马|MXP|FCO": "🇮🇹 意大利",
+    r"西班牙|Spain|\bES\b|\bESP\b|马德里|巴塞罗那|MAD|BCN": "🇪🇸 西班牙",
+    r"波兰|Poland|\bPL\b|\bPOL\b|华沙|WAW": "🇵🇱 波兰",
+    r"俄罗斯|Russia|\bRU\b|\bRUS\b|莫斯科|SVO": "🇷🇺 俄罗斯",
+    r"芬兰|Finland|\bFI\b|\bFIN\b|赫尔辛基|HEL": "🇫🇮 芬兰",
+    r"挪威|Norway|\bNO\b|\bNOR\b|奥斯陆|OSL": "🇳🇴 挪威",
+    r"丹麦|Denmark|\bDK\b|\bDNK\b|哥本哈根|CPH": "🇩🇰 丹麦",
+    r"奥地利|Austria|\bAT\b|\bAUT\b|维也纳|VIE": "🇦🇹 奥地利",
+    r"比利时|Belgium|\bBE\b|\bBEL\b|布鲁塞尔|BRU": "🇧🇪 比利时",
+    r"爱尔兰|Ireland|\bIE\b|\bIRL\b|都柏林|DUB": "🇮🇪 爱尔兰",
+    r"葡萄牙|Portugal|\bPT\b|\bPRT\b|里斯本|LIS": "🇵🇹 葡萄牙",
+    r"希腊|Greece|\bGR\b|\bGRC\b|雅典|ATH": "🇬🇷 希腊",
+    r"捷克|Czech|\bCZ\b|\bCZE\b|布拉格|PRG": "🇨🇿 捷克",
+    r"匈牙利|Hungary|\bHU\b|\bHUN\b|布达佩斯|BUD": "🇭🇺 匈牙利",
+    r"罗马尼亚|Romania|\bRO\b|\bROU\b|布加勒斯特|OTP": "🇷🇴 罗马尼亚",
+    r"保加利亚|Bulgaria|\bBG\b|索非亚|SOF": "🇧🇬 保加利亚",
+    r"乌克兰|Ukraine|\bUA\b|\bUKR\b|基辅|KBP": "🇺🇦 乌克兰",
+    r"冰岛|Iceland|\bIS\b|\bISL\b|雷克雅未克|KEF": "🇮🇸 冰岛",
+    r"卢森堡|Luxembourg|\bLU\b|\bLUX\b": "🇱🇺 卢森堡",
+    r"立陶宛|Lithuania|\bLT\b|VNO": "🇱🇹 立陶宛",
+    r"拉脱维亚|Latvia|\bLV\b|RIX": "🇱🇻 拉脱维亚",
+    r"爱沙尼亚|Estonia|\bEE\b|TLL": "🇪🇪 爱沙尼亚",
+    r"斯洛伐克|Slovakia|\bSK\b|BTS": "🇸🇰 斯洛伐克",
+    r"斯洛文尼亚|Slovenia|\bSI\b|LJU": "🇸🇮 斯洛文尼亚",
+    r"塞尔维亚|Serbia|\bRS\b|BEG": "🇷🇸 塞尔维亚",
+    r"克罗地亚|Croatia|\bHR\b|ZAG": "🇭🇷 克罗地亚",
+    r"美国|States|America|\bUS\b|\bUSA\b|洛杉矶|硅谷|西雅图|芝加哥|纽约|达拉斯|圣何塞|凤凰城|波特兰|LAX|SJC|SEA|ORD|JFK|DFW|PHX": "🇺🇸 美国",
+    r"加拿大|Canada|\bCA\b|\bCAN\b|温哥华|多伦多|YVR|YYZ": "🇨🇦 加拿大",
+    r"墨西哥|Mexico|\bMX\b|\bMEX\b|墨西哥城|MEX": "🇲🇽 墨西哥",
+    r"巴西|Brazil|\bBR\b|\bBRA\b|圣保罗|GRU": "🇧🇷 巴西",
+    r"阿根廷|Argentina|\bAR\b|\bARG\b|布宜诺斯艾利斯|EZE": "🇦🇷 阿根廷",
+    r"智利|Chile|\bCL\b|圣地亚哥|SCL": "🇨🇱 智利",
+    r"哥伦比亚|Colombia|\bCO\b|BOG": "🇨🇴 哥伦比亚",
+    r"秘鲁|Peru|\bPE\b|LIM": "🇵🇪 秘鲁",
+    r"乌拉圭|Uruguay|\bUY\b|MVD": "🇺🇾 乌拉圭",
+    r"巴拿马|Panama|\bPA\b|PTY": "🇵🇦 巴拿马",
+    r"哥斯达黎加|Costa Rica|\bCR\b|SJO": "🇨🇷 哥斯达黎加",
+    r"澳大利亚|澳洲|Australia|\bAU\b|\bAUS\b|悉尼|墨尔本|SYD|MEL": "🇦🇺 澳大利亚",
+    r"新西兰|New Zealand|\bNZ\b|\bNZL\b|奥克兰|AKL": "🇳🇿 新西兰",
+    r"南非|South Africa|\bZA\b|约翰内斯堡|JNB": "🇿🇦 南非",
+    r"埃及|Egypt|\bEG\b|开罗|CAI": "🇪🇬 埃及",
+    r"尼日利亚|Nigeria|\bNG\b|LOS": "🇳🇬 尼日利亚",
+    r"肯尼亚|Kenya|\bKE\b|NBO": "🇰🇪 肯尼亚",
 }
 
 # 匹配 Unicode 国旗 Emoji（区域指示符号对）
@@ -641,7 +692,7 @@ def get_flag(ip):
     if not geoip2 or not os.path.exists(GEOIP_DB): return ""
     try:
         iso = geoip2.database.Reader(GEOIP_DB).country(ip).country.iso_code
-        flags = {"US":"🇺🇸","HK":"🇭🇰","JP":"🇯🇵","SG":"🇸🇬","TW":"🇹🇼","KR":"🇰🇷","CN":"🇨🇳","GB":"🇬🇧","DE":"🇩🇪","FR":"🇫🇷","RU":"🇷🇺","CA":"🇨🇦","AU":"🇦🇺"}
+        flags = {"AE":"🇦🇪","AR":"🇦🇷","AT":"🇦🇹","AU":"🇦🇺","BD":"🇧🇩","BE":"🇧🇪","BG":"🇧🇬","BR":"🇧🇷","CA":"🇨🇦","CH":"🇨🇭","CL":"🇨🇱","CN":"🇨🇳","CO":"🇨🇴","CR":"🇨🇷","CZ":"🇨🇿","DE":"🇩🇪","DK":"🇩🇰","EE":"🇪🇪","EG":"🇪🇬","ES":"🇪🇸","FI":"🇫🇮","FR":"🇫🇷","GB":"🇬🇧","GR":"🇬🇷","HK":"🇭🇰","HR":"🇭🇷","HU":"🇭🇺","ID":"🇮🇩","IE":"🇮🇪","IL":"🇮🇱","IN":"🇮🇳","IS":"🇮🇸","IT":"🇮🇹","JP":"🇯🇵","KE":"🇰🇪","KH":"🇰🇭","KR":"🇰🇷","KZ":"🇰🇿","LK":"🇱🇰","LT":"🇱🇹","LU":"🇱🇺","LV":"🇱🇻","MM":"🇲🇲","MN":"🇲🇳","MO":"🇲🇴","MX":"🇲🇽","MY":"🇲🇾","NG":"🇳🇬","NL":"🇳🇱","NO":"🇳🇴","NP":"🇳🇵","NZ":"🇳🇿","PA":"🇵🇦","PE":"🇵🇪","PH":"🇵🇭","PK":"🇵🇰","PL":"🇵🇱","PT":"🇵🇹","RO":"🇷🇴","RS":"🇷🇸","RU":"🇷🇺","SA":"🇸🇦","SE":"🇸🇪","SG":"🇸🇬","SI":"🇸🇮","SK":"🇸🇰","TH":"🇹🇭","TR":"🇹🇷","TW":"🇹🇼","UA":"🇺🇦","UK":"🇬🇧","US":"🇺🇸","UY":"🇺🇾","VN":"🇻🇳","ZA":"🇿🇦"}
         return flags.get(iso, iso)
     except: return ""
 
@@ -1522,6 +1573,10 @@ def parse_uri(uri):
                 "alpn": q.get('alpn', ['h3'])[0],
             }
 
+            if q.get('obfs', [''])[0]:
+                b["obfs"] = q.get('obfs', [''])[0]
+                b["obfs-password"] = q.get('obfs-password', [''])[0] or q.get('obfs_password', [''])[0]
+
             if ports_spec:
                 b["ports"] = ports_spec
                 if mport_raw:
@@ -1756,6 +1811,9 @@ def gen_uri(n, ip=None, port=None, name=None):
         skip_cert = n.get('skip-cert-verify') or is_ip_server or (sni and server_str != sni)
 
         p = {'sni': sni, 'alpn': n.get('alpn', 'h3')}
+        if n.get('obfs'):
+            p['obfs'] = n['obfs']
+            p['obfs-password'] = n.get('obfs-password') or n.get('obfs_password') or ''
         if skip_cert:
             p['insecure'] = '1'
             p['allowInsecure'] = '1'
@@ -3242,6 +3300,15 @@ def sub():
     if SUB_TOKEN_CHECK and token != correct_token: return "Access Denied", 403
     
     nodes = d.get('cached_nodes', [])
+    # 协议排序：同一订阅源内 UDP(hy2/tuic) 优先，Reality/TCP 排后（2026-11 由 rn-usa 下发）
+    _proto_rank = {'tuic': 0, 'hysteria2': 1}
+    _tag_rank = {}
+    for _n in nodes:
+        _t = _n.get('_tag', '') if isinstance(_n, dict) else ''
+        if _t not in _tag_rank:
+            _tag_rank[_t] = len(_tag_rank)
+    nodes = sorted(nodes, key=lambda _n: (_tag_rank.get(_n.get('_tag', '') if isinstance(_n, dict) else '', 999),
+                                          _proto_rank.get(_n.get('type', '') if isinstance(_n, dict) else '', 2)))
     raw_ips = d.get('ips', '').splitlines()
     ips = [x.strip() for x in raw_ips if x.strip() and IP_SEPARATOR not in x and "#####" not in x]
     
