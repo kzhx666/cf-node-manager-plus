@@ -76,7 +76,7 @@ app = Flask(__name__)
 try: app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 except: pass
 
-APP_VERSION = "v43.20-komari-nezha-automatch"
+APP_VERSION = "v44.00-xhttp-h3-ecosystem"
 BACKUP_FILE = os.path.join(DATA_DIR, "data.json.bak")
 CACHE_FILE = os.path.join(DATA_DIR, "domain_cache.json")
 GEOIP_DB = os.path.join(DATA_DIR, "Country.mmdb")
@@ -1246,7 +1246,9 @@ def clash_to_internal(p):
             if obfs_opts.get('host'): node['obfs_host'] = obfs_opts.get('host')
         node['udp'] = bool(p.get('udp', True))
 
-    net = p.get('network', 'tcp')
+    net = str(p.get('network', 'tcp')).lower()
+    if net == 'splithttp':
+        net = 'xhttp'
     node['network'] = net
     if net == 'ws' or p.get('ws-opts'):
         node['network'] = 'ws'
@@ -1255,6 +1257,15 @@ def clash_to_internal(p):
         headers = ws_opts.get('headers', {})
         if 'Host' in headers or 'host' in headers:
             node['ws-host'] = headers.get('Host') or headers.get('host')
+    elif net == 'xhttp' or p.get('xhttp-opts'):
+        node['network'] = 'xhttp'
+        x_opts = p.get('xhttp-opts') or {}
+        node['xhttp-path'] = x_opts.get('path', '/')
+        if x_opts.get('host'):
+            node['xhttp-host'] = x_opts.get('host')
+        node['xhttp-mode'] = x_opts.get('mode', 'stream-up')
+        if x_opts.get('extra'):
+            node['xhttp-extra'] = x_opts.get('extra')
     elif net == 'grpc' or p.get('grpc-opts'):
         node['network'] = 'grpc'
         grpc_opts = p.get('grpc-opts', {})
@@ -1300,15 +1311,22 @@ def parse_uri(uri):
         }
 
         if p.scheme == "vless":
+            raw_net = (q.get('type', ['tcp'])[0] or 'tcp').strip().lower()
+            if raw_net == 'splithttp':
+                raw_net = 'xhttp'
             b.update({
                 'type': 'vless',
-                'network': q.get('type', ['tcp'])[0],
+                'network': raw_net,
                 'tls': q.get('security', [''])[0] in ['tls', 'reality'],
                 'reality': q.get('security', [''])[0] == 'reality',
                 'flow': q.get('flow', [''])[0],
                 'sni': q.get('sni', [''])[0] or q.get('host', [''])[0],
                 'headerType': q.get('headerType', ['none'])[0],
             })
+            if q.get('alpn'):
+                alpn_list = [x.strip() for x in q.get('alpn', [''])[0].split(',') if x.strip()]
+                if alpn_list:
+                    b['alpn'] = alpn_list
             if b['reality']:
                 b.update({
                     'pbk': q.get('pbk', [''])[0],
@@ -1329,6 +1347,14 @@ def parse_uri(uri):
                 b['fp'] = q.get('fp')[0]
             if b['network'] == 'ws':
                 b.update({'ws-path': q.get('path', ['/'])[0], 'ws-host': q.get('host', [''])[0]})
+            elif b['network'] == 'xhttp':
+                b.update({
+                    'xhttp-path': q.get('path', ['/'])[0] or '/',
+                    'xhttp-host': q.get('host', [''])[0] or b.get('sni', ''),
+                    'xhttp-mode': q.get('mode', ['stream-up'])[0] or 'stream-up',
+                })
+                if q.get('extra'):
+                    b['xhttp-extra'] = q.get('extra')[0]
             elif b['network'] == 'grpc':
                 b['grpc-name'] = q.get('serviceName', [''])[0]
             return b
@@ -1656,16 +1682,24 @@ def gen_clash(n, ip=None, port=None, name=None):
             return [x.strip() for x in val.split(',')] if ',' in val else [val]
 
         if n['type'] == 'vless':
-            c.update({"uuid":n['uuid'], "network":n['network'], "tls":n['tls']})
+            net_eff = 'xhttp' if n.get('network') in ('xhttp', 'splithttp') else n.get('network', 'tcp')
+            c.update({"uuid": n['uuid'], "network": net_eff, "tls": n['tls']})
             if n.get('sni'): c['servername'] = n['sni']
+            if n.get('alpn'): c['alpn'] = get_alpn_list(n)
             if n.get('flow'): c['flow'] = n['flow']
-            if n.get('reality'): c.update({'reality-opts': {'public-key':n['pbk'], 'short-id':n['sid']}, 'client-fingerprint':n.get('fp','chrome')})
+            if n.get('reality'): c.update({'reality-opts': {'public-key': n['pbk'], 'short-id': n['sid']}, 'client-fingerprint': n.get('fp', 'chrome')})
             else: c['client-fingerprint'] = 'chrome'
             if n.get('fp'): c['client-fingerprint'] = n['fp']
-            if n['network']=='ws':
+            if net_eff == 'ws':
                 ws_host = n.get('ws-host') or n.get('sni') or ''
                 c['ws-opts'] = {'path': n.get('ws-path') or '/', 'headers': {'Host': ws_host}}
-            elif n['network']=='grpc': c['grpc-opts'] = {'grpc-service-name':n.get('grpc-name')}
+            elif net_eff == 'xhttp':
+                x_host = n.get('xhttp-host') or n.get('ws-host') or n.get('sni') or ''
+                x_opts = {'path': n.get('xhttp-path') or n.get('ws-path') or '/', 'mode': n.get('xhttp-mode') or 'stream-up'}
+                if x_host:
+                    x_opts['host'] = x_host
+                c['xhttp-opts'] = x_opts
+            elif net_eff == 'grpc': c['grpc-opts'] = {'grpc-service-name': n.get('grpc-name')}
         elif n['type'] == 'vmess':
             c.update({"uuid":n['uuid'], "alterId":n['alterId'], "cipher":"auto", "network":n['network']})
             if n.get('tls'): c['tls']=True; c['servername']=n.get('sni')
@@ -1766,19 +1800,23 @@ def gen_uri(n, ip=None, port=None, name=None):
     port = str(port or n['port']); remark = urllib.parse.quote(name or n['name'])
     if n['type'] == 'vless':
         sec = 'reality' if n.get('reality') else ('tls' if n.get('tls') else 'none')
-        p = {'type': n.get('network', 'tcp'), 'security': sec, 'encryption': n.get('encryption', 'none')}
+        net_eff = 'xhttp' if n.get('network') in ('xhttp', 'splithttp') else n.get('network', 'tcp')
+        p = {'type': net_eff, 'security': sec, 'encryption': n.get('encryption', 'none')}
         if n.get('reality'):
             p.update({'pbk': n.get('pbk', ''), 'sid': n.get('sid', ''), 'fp': n.get('fp', 'chrome')})
         if n.get('sni'):
             p['sni'] = n['sni']
+        if n.get('alpn'):
+            alpn_val = n['alpn']
+            p['alpn'] = ','.join(str(x).strip() for x in alpn_val if str(x).strip()) if isinstance(alpn_val, (list, tuple)) else str(alpn_val).strip()
         if n.get('flow'):
             p['flow'] = n['flow']
         if n.get('fp'):
             p['fp'] = n['fp']
-        if n.get('headerType'):
+        if net_eff == 'tcp':
+            p['headerType'] = n.get('headerType') or 'none'
+        elif n.get('headerType') and n.get('headerType') != 'none':
             p['headerType'] = n['headerType']
-        elif n.get('network', 'tcp') == 'tcp':
-            p['headerType'] = 'none'
         server_str = str(server)
         is_ip_server = bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}$", server_str) or server_str.startswith('[') or ':' in server_str)
         sni = n.get('sni', '')
@@ -1786,9 +1824,17 @@ def gen_uri(n, ip=None, port=None, name=None):
 
         if should_skip_cert:
             p['insecure'] = '1'; p['allowInsecure'] = '1'; p['allow_insecure'] = '1'; p['skip-cert-verify'] = '1'
-        if n.get('network') == 'ws':
+        if net_eff == 'ws':
             p.update({'path': n.get('ws-path', '/'), 'host': n.get('ws-host', '')})
-        elif n.get('network') == 'grpc':
+        elif net_eff == 'xhttp':
+            p['path'] = n.get('xhttp-path') or n.get('ws-path') or '/'
+            x_host = n.get('xhttp-host') or n.get('ws-host') or n.get('sni') or ''
+            if x_host:
+                p['host'] = x_host
+            p['mode'] = n.get('xhttp-mode') or 'stream-up'
+            if n.get('xhttp-extra'):
+                p['extra'] = n['xhttp-extra']
+        elif net_eff == 'grpc':
             p['serviceName'] = n.get('grpc-name', '')
         return f"vless://{n['uuid']}@{server}:{port}?{urllib.parse.urlencode(p)}#{remark}"
     elif n['type'] == 'vmess':
@@ -1894,12 +1940,15 @@ def gen_uri(n, ip=None, port=None, name=None):
         return f"{uri}#{remark}"
     return None
 
-def gen_singbox(n, ip=None, port=None, name=None):
+def gen_singbox(n, ip=None, port=None, name=None, allow_xhttp=False):
     try:
         server = ip or n['server']
         port = int(port or n.get('port') or 443)
         tag = name or n['name']
         ntype = n.get('type')
+        # Official sing-box core does not support xhttp/splithttp yet; skip by default to prevent client config errors
+        if n.get('network') in ('xhttp', 'splithttp') and not allow_xhttp:
+            return None
         
         def get_alpn_list(obj):
             val = obj.get('alpn', ['h3'] if ntype in ['hysteria2', 'tuic'] else [])
@@ -1941,6 +1990,12 @@ def gen_singbox(n, ip=None, port=None, name=None):
                 if n.get('ws-host'):
                     ws["headers"] = {"Host": n['ws-host']}
                 return ws
+            elif net in ('xhttp', 'splithttp') and allow_xhttp:
+                xh = {"type": "xhttp", "path": n.get('xhttp-path') or n.get('ws-path') or "/", "mode": n.get('xhttp-mode') or "stream-up"}
+                x_host = n.get('xhttp-host') or n.get('ws-host') or n.get('sni')
+                if x_host:
+                    xh["host"] = x_host
+                return xh
             elif net == 'grpc':
                 grpc = {"type": "grpc"}
                 if n.get('grpc-name'):
@@ -2363,11 +2418,14 @@ async def async_process_subs():
                     ports_fp = ''
                     if n.get('ports'): ports_fp = str(n.get('ports'))
                     elif n.get('server_ports'): ports_fp = ','.join([str(x) for x in n.get('server_ports')])
-                    path_fp = n.get('ws-path') or n.get('grpc-name') or ''
-                    host_fp = n.get('ws-host') or n.get('sni') or ''
+                    net_fp = n.get('network') or 'tcp'
+                    path_fp = n.get('xhttp-path') or n.get('ws-path') or n.get('grpc-name') or ''
+                    mode_fp = n.get('xhttp-mode') or ''
+                    alpn_fp = ','.join(n['alpn']) if isinstance(n.get('alpn'), (list, tuple)) else str(n.get('alpn') or '')
+                    host_fp = n.get('xhttp-host') or n.get('ws-host') or n.get('sni') or ''
                     name_fp = n.get('name') or ''
                     tag_fp = n.get('_tag') or ''
-                    fp = f"{n.get('type')}|{n.get('uuid','')}|{n.get('password','')}|{n.get('server')}|{n.get('port')}|{ports_fp}|{path_fp}|{host_fp}|{name_fp}|{tag_fp}"
+                    fp = f"{n.get('type')}|{net_fp}|{mode_fp}|{alpn_fp}|{n.get('uuid','')}|{n.get('password','')}|{n.get('server')}|{n.get('port')}|{ports_fp}|{path_fp}|{host_fp}|{name_fp}|{tag_fp}"
                     if fp not in unique: unique[fp] = n
                 
                 for n in unique.values():
@@ -2482,7 +2540,7 @@ def require_auth():
                 resp = make_response(redirect('/'))
                 token = create_auth_token(current_pwd)
                 resp.set_cookie('auth_session', token, max_age=86400*30, httponly=True, samesite='Lax')
-                resp.set_cookie('auth', current_pwd, max_age=86400*30, httponly=True, samesite='Lax')
+                resp.delete_cookie('auth')
                 return resp
             else:
                 record_failed_attempt(ip)
@@ -2576,7 +2634,7 @@ def api_login():
         max_age = 86400 * 30 if remember else None
         resp = make_response(jsonify({"status": "success", "msg": "登录成功"}))
         resp.set_cookie('auth_session', token, max_age=max_age, httponly=True, samesite='Lax')
-        resp.set_cookie('auth', current_pwd, max_age=max_age, httponly=True, samesite='Lax')
+        resp.delete_cookie('auth')
         return resp
     else:
         lock_sec = record_failed_attempt(ip)
@@ -2608,7 +2666,9 @@ def api_change_password():
     new_token = create_auth_token(new_pwd)
     resp = make_response(jsonify({"status": "success", "msg": "管理员密码修改成功！"}))
     resp.set_cookie('auth_session', new_token, max_age=86400 * 30, httponly=True, samesite='Lax')
-    resp.set_cookie('auth', new_pwd, max_age=86400 * 30, httponly=True, samesite='Lax')
+    resp.delete_cookie('auth')
+    return resp
+
 @app.route('/api/auth/update_security', methods=['POST'])
 def api_update_security():
     if not is_authenticated():
@@ -2656,7 +2716,7 @@ def api_update_security():
     }))
     if new_token:
         resp.set_cookie('auth_session', new_token, max_age=86400 * 30, httponly=True, samesite='Lax')
-        resp.set_cookie('auth', current_pwd, max_age=86400 * 30, httponly=True, samesite='Lax')
+        resp.delete_cookie('auth')
     return resp
 
 @app.route('/logout')
@@ -2714,6 +2774,15 @@ def save():
 
     d['config']['stealth_mode'] = (request.form.get('cfg_stealth_mode') == '1' or str(request.form.get('cfg_stealth_mode', '')).lower() in ('true', 'yes', 'on'))
     d['config']['argo_80'] = (request.form.get('cfg_argo_80') == '1' or str(request.form.get('cfg_argo_80', '')).lower() in ('true', 'yes', 'on'))
+    d['config']['quota_auto_pause'] = (request.form.get('cfg_quota_auto_pause') == '1' or str(request.form.get('cfg_quota_auto_pause', '')).lower() in ('true', 'yes', 'on'))
+    try:
+        q_th = int(request.form.get('cfg_quota_pause_threshold', d['config'].get('quota_pause_threshold', 98)))
+        d['config']['quota_pause_threshold'] = max(50, min(100, q_th))
+    except Exception:
+        d['config']['quota_pause_threshold'] = 98
+    d['config']['auto_skip_unhealthy'] = (request.form.get('cfg_auto_skip_unhealthy') == '1' or str(request.form.get('cfg_auto_skip_unhealthy', '')).lower() in ('true', 'yes', 'on'))
+    if 'cfg_cluster_panel_url' in request.form:
+        d['config']['cluster_panel_url'] = request.form.get('cfg_cluster_panel_url', '').strip().rstrip('/')
 
     new_web_password = request.form.get('cfg_web_password', '').strip()
     if new_web_password:
@@ -2727,10 +2796,13 @@ def save():
     if not probe_ids:
         probe_ids = request.form.getlist('sub_nezha_ids[]')
 
+    old_subs_by_tag = {str(s.get('tag', '')).strip(): s for s in d.get('remote_subs', []) if isinstance(s, dict) and s.get('tag')}
     new_subs = []
     for i, u in enumerate(urls):
         if u.strip():
-            old_info = d['remote_subs'][i].get('info') if i < len(d['remote_subs']) else None
+            tag_val = tags[i].strip() if i < len(tags) else ""
+            old_sub = old_subs_by_tag.get(tag_val) or (d['remote_subs'][i] if i < len(d['remote_subs']) else {})
+            old_info = old_sub.get('info') if isinstance(old_sub, dict) else None
             if isinstance(old_info, dict):
                 tot = str(old_info.get('total', ''))
                 exp = str(old_info.get('expire', ''))
@@ -2747,15 +2819,20 @@ def save():
                 if isinstance(old_info, dict) and old_info.get('matched_probe'):
                     old_info = None
             
-            new_subs.append({
+            sub_entry = {
                 "url": u.strip(),
-                "tag": tags[i].strip(),
+                "tag": tag_val,
                 "enabled": is_enabled,
                 "quota_gb": q_val,
                 "probe_id": pid_val,
                 "nezha_id": pid_val,
                 "info": old_info
-            })
+            }
+            if isinstance(old_sub, dict):
+                for keep_k in ('vps_meta', 'vps_health', 'expire', 'nodes_json'):
+                    if old_sub.get(keep_k) is not None:
+                        sub_entry[keep_k] = old_sub[keep_k]
+            new_subs.append(sub_entry)
     d['remote_subs'] = new_subs
     save_data(d)
     threading.Thread(target=run_sync_thread, kwargs={"include_ip_fetch": True}).start()
@@ -2764,7 +2841,7 @@ def save():
     if new_web_password:
         new_token = create_auth_token(new_web_password)
         resp.set_cookie('auth_session', new_token, max_age=86400*30, httponly=True, samesite='Lax')
-        resp.set_cookie('auth', new_web_password, max_age=86400*30, httponly=True, samesite='Lax')
+        resp.delete_cookie('auth')
     return resp
 
 @app.route('/api/fetch_ips', methods=['POST'])
@@ -2839,7 +2916,11 @@ def api_push_nodes():
                     "tag": single_tag,
                     "nodes": single_nodes,
                     "nodes_json": single_nodes_json,
-                    "enabled": data_payload.get('enabled')
+                    "enabled": data_payload.get('enabled'),
+                    "probe_id": data_payload.get('probe_id', ''),
+                    "quota_gb": data_payload.get('quota_gb', 0),
+                    "expire": data_payload.get('expire', ''),
+                    "vps_meta": data_payload.get('vps_meta'),
                 }]
             else:
                 sources_input = []
@@ -2869,15 +2950,15 @@ def api_push_nodes():
             if not nodes_str and not valid_json_nodes:
                 continue
 
-            # 仅在传输层包含 ws/grpc 时才允许启发式判定为 Argo/优选节点
+            # 仅在传输层包含 ws/grpc/xhttp/splithttp 时才允许启发式判定为 Argo/优选节点
             parsed_preview = parse_uri_list(nodes_list) + valid_json_nodes
             has_cf_transport = any(
-                isinstance(pn, dict) and pn.get('type') in ('vless', 'vmess', 'trojan') and pn.get('network') in ('ws', 'grpc') and not pn.get('reality')
+                isinstance(pn, dict) and pn.get('type') in ('vless', 'vmess', 'trojan') and pn.get('network') in ('ws', 'grpc', 'xhttp', 'splithttp') and not pn.get('reality')
                 for pn in parsed_preview
             )
-            is_argo = has_cf_transport and (('argo' in tag.lower()) or ('优选' in tag) or ('argo' in nodes_str.lower()))
+            is_argo = has_cf_transport and (('argo' in tag.lower()) or ('优选' in tag) or ('argo' in nodes_str.lower()) or ('xhttp' in nodes_str.lower()))
 
-            # 优选开关解析：优先显式传参；若未传，则仅对含 ws/grpc 的 Argo 节点默认开启优选
+            # 优选开关解析：优先显式传参；若未传，则仅对含 ws/grpc/xhttp 的 Argo 节点默认开启优选
             item_enabled = s_item.get('enabled')
             if item_enabled is not None:
                 if isinstance(item_enabled, str):
@@ -2886,6 +2967,16 @@ def api_push_nodes():
                     item_enabled = bool(item_enabled)
             else:
                 item_enabled = is_argo
+
+            # 提取随推送传入的三项目生态元数据 (探针 ID / 配额 / 到期日 / VPS 信息)
+            inc_probe_id = str(s_item.get('probe_id') or '').strip()
+            inc_quota = 0.0
+            try:
+                inc_quota = float(s_item.get('quota_gb') or 0)
+            except Exception:
+                inc_quota = 0.0
+            inc_expire = str(s_item.get('expire') or '').strip()
+            inc_vps_meta = s_item.get('vps_meta') if isinstance(s_item.get('vps_meta'), dict) else None
 
             # 检查是否已存在同名订阅源
             found_idx = -1
@@ -2908,31 +2999,46 @@ def api_push_nodes():
                     if valid_json_nodes:
                         existing_sub['nodes_json'] = (existing_sub.get('nodes_json') or []) + valid_json_nodes
                 existing_sub['enabled'] = item_enabled
+                if inc_probe_id and existing_sub.get('probe_id') != '__none__':
+                    existing_sub['probe_id'] = inc_probe_id
+                    existing_sub['nezha_id'] = inc_probe_id
+                if inc_quota > 0:
+                    existing_sub['quota_gb'] = inc_quota
+                if inc_expire:
+                    existing_sub['expire'] = inc_expire
+                if inc_vps_meta:
+                    existing_sub['vps_meta'] = inc_vps_meta
                 items_to_insert.append(existing_sub)
             else:
                 new_sub = {
                     "url": nodes_str,
                     "tag": tag,
                     "enabled": item_enabled,
-                    "quota_gb": 0,
-                    "probe_id": "",
-                    "nezha_id": "",
+                    "quota_gb": inc_quota if inc_quota > 0 else 0,
+                    "probe_id": inc_probe_id,
+                    "nezha_id": inc_probe_id,
                     "info": None
                 }
+                if inc_expire:
+                    new_sub['expire'] = inc_expire
+                if inc_vps_meta:
+                    new_sub['vps_meta'] = inc_vps_meta
                 if valid_json_nodes:
                     new_sub['nodes_json'] = valid_json_nodes
-                # 如果是 Argo 独立订阅，自动尝试继承同 VPS 主订阅已有的探针与配额
-                if is_argo:
+                # 如果是 Argo 独立订阅且未显式传探针/配额，自动尝试继承同 VPS 主订阅已有的探针与配额
+                if is_argo and (not new_sub.get('probe_id') or not new_sub.get('quota_gb')):
                     base_tag = re.sub(r'[\-_\s]*(argo|优选|本机|直连)[\-_\s]*', '', tag, flags=re.IGNORECASE).strip()
                     for s in (items_to_insert + subs):
                         s_tag = s.get('tag', '').strip()
                         s_base = re.sub(r'[\-_\s]*(argo|优选|本机|直连)[\-_\s]*', '', s_tag, flags=re.IGNORECASE).strip()
                         if s_tag == base_tag or s_tag.lower() == base_tag.lower() or (base_tag and s_base.lower() == base_tag.lower()):
-                            if s.get('probe_id'):
+                            if not new_sub.get('probe_id') and s.get('probe_id'):
                                 new_sub['probe_id'] = s.get('probe_id')
                                 new_sub['nezha_id'] = s.get('probe_id')
-                            if s.get('quota_gb'):
+                            if not new_sub.get('quota_gb') and s.get('quota_gb'):
                                 new_sub['quota_gb'] = s.get('quota_gb')
+                            if not new_sub.get('expire') and s.get('expire'):
+                                new_sub['expire'] = s.get('expire')
                             if s.get('info') and isinstance(s.get('info'), dict) and s.get('info').get('used') != 'VPS':
                                 new_sub['info'] = copy.deepcopy(s.get('info'))
                             break
@@ -3035,6 +3141,194 @@ def api_sync_single():
         threading.Thread(target=run_sync_thread).start()
         return jsonify({"status": "ok", "msg": f"已触发【{subs[idx].get('tag') or '节点'}】同步"})
     return jsonify({"status": "error", "msg": "未找到指定订阅"})
+
+@app.route('/api/sources', methods=['GET'])
+def api_sources():
+    """Ecosystem API: return live subscription sources & statistics (used by vps-cluster-manager)."""
+    d = load_data()
+    subs = d.get('remote_subs', [])
+    raw_ips = d.get('ips', '').splitlines()
+    ip_list = [x.strip() for x in raw_ips if x.strip() and IP_SEPARATOR not in x and "#####" not in x]
+    cfg = d.get('config', {})
+    token = cfg.get('sub_token') or get_current_password()
+    sources_summary = []
+    for s in subs:
+        if not isinstance(s, dict):
+            continue
+        sources_summary.append({
+            "tag": s.get('tag', ''),
+            "enabled": bool(s.get('enabled', True)),
+            "probe_id": s.get('probe_id', ''),
+            "quota_gb": s.get('quota_gb', 0),
+            "expire": s.get('expire', ''),
+            "info": s.get('info'),
+            "vps_health": s.get('vps_health'),
+            "vps_meta": s.get('vps_meta'),
+        })
+    return jsonify({
+        "status": "success",
+        "version": APP_VERSION,
+        "sub_count": len(sources_summary),
+        "node_count": len(d.get('cached_nodes', [])),
+        "ip_count": len(ip_list),
+        "probe_count": len(d.get('cached_probe_nodes', [])),
+        "sub_url": f"{request.url_root}sub?token={token}",
+        "sources": sources_summary,
+    })
+
+
+@app.route('/api/ecosystem/sync_config', methods=['POST'])
+def api_ecosystem_sync_config():
+    """Ecosystem API: receive probe credentials & cluster panel URL from vps-cluster-manager."""
+    data = request.get_json(silent=True) or {}
+    d = load_data()
+    cfg = d.setdefault('config', {})
+    changed = False
+    if data.get('probe_type'):
+        cfg['probe_type'] = str(data['probe_type']).strip().lower()
+        changed = True
+    if data.get('probe_url'):
+        purl = str(data['probe_url']).strip().rstrip('/')
+        cfg['probe_url'] = purl
+        cfg['nezha_url'] = purl
+        changed = True
+    if data.get('probe_token'):
+        ptok = str(data['probe_token']).strip()
+        cfg['probe_token'] = ptok
+        cfg['nezha_token'] = ptok
+        changed = True
+    if 'cluster_panel_url' in data and data.get('cluster_panel_url'):
+        cfg['cluster_panel_url'] = str(data['cluster_panel_url']).strip().rstrip('/')
+        changed = True
+    if changed:
+        save_data(d)
+        write_log(f"Ecosystem Config Synced: probe={cfg.get('probe_type')} url={cfg.get('probe_url')} cluster={cfg.get('cluster_panel_url')}")
+        threading.Thread(target=run_sync_thread, kwargs={"include_ip_fetch": False}, daemon=True).start()
+    return jsonify({"status": "success", "msg": "生态配置已同步并触发后台探针刷新", "changed": changed})
+
+
+@app.route('/api/ecosystem/health_sync', methods=['POST'])
+def api_ecosystem_health_sync():
+    """Ecosystem API: receive VPS health / CN-reachability / sendzhong / expiry state from vps-cluster-manager."""
+    data = request.get_json(silent=True) or {}
+    servers = data.get('servers') or []
+    synced_at = data.get('synced_at') or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if not isinstance(servers, list):
+        return jsonify({"status": "error", "msg": "servers 参数无效"}), 400
+
+    d = load_data()
+    subs = d.get('remote_subs', [])
+    by_tag = {}
+    by_vps_id = {}
+    by_host = {}
+    by_name = {}
+    for s in servers:
+        if not isinstance(s, dict):
+            continue
+        for t in (s.get('tag_main'), s.get('tag_argo')):
+            if t and str(t).strip():
+                by_tag[str(t).strip().lower()] = s
+        if s.get('vps_id'):
+            by_vps_id[str(s['vps_id'])] = s
+        if s.get('host'):
+            by_host[str(s['host']).strip().lower()] = s
+        if s.get('name'):
+            by_name[str(s['name']).strip().lower()] = s
+
+    matched = 0
+    for sub in subs:
+        if not isinstance(sub, dict):
+            continue
+        stag = str(sub.get('tag', '')).strip().lower()
+        vmeta = sub.get('vps_meta') or {}
+        srv = (
+            by_tag.get(stag)
+            or (by_vps_id.get(str(vmeta.get('vps_id'))) if vmeta.get('vps_id') else None)
+            or (by_host.get(str(vmeta.get('host', '')).strip().lower()) if vmeta.get('host') else None)
+        )
+        if not srv and stag:
+            base = re.sub(r'(本机|优选|直连|argo)$', '', stag, flags=re.IGNORECASE).strip('-_ ')
+            srv = by_name.get(base)
+        if srv:
+            matched += 1
+            sub['vps_health'] = {
+                "vps_id": srv.get('vps_id', ''),
+                "name": srv.get('name', ''),
+                "host": srv.get('host', ''),
+                "status": srv.get('status', 'idle'),
+                "singbox_running": srv.get('singbox_running'),
+                "argo_running": srv.get('argo_running'),
+                "xray_argo_running": srv.get('xray_argo_running'),
+                "argo_transport": srv.get('argo_transport', ''),
+                "latency_ms": srv.get('latency_ms'),
+                "cn_ok": srv.get('cn_ok'),
+                "cn_ms": srv.get('cn_ms'),
+                "sz_verdict": srv.get('sz_verdict', ''),
+                "expired_at": srv.get('expired_at', ''),
+                "synced_at": synced_at,
+            }
+            if srv.get('expired_at') and not sub.get('expire'):
+                sub['expire'] = srv['expired_at']
+
+    d['remote_subs'] = subs
+    d['last_health_sync'] = synced_at
+    save_data(d)
+    return jsonify({"status": "success", "matched": matched, "total_servers": len(servers)})
+
+
+@app.route('/api/test_ips', methods=['POST'])
+def api_test_ips():
+    """Online CF Preferred IP concurrent TCP/TLS latency tester & sorter."""
+    from concurrent.futures import ThreadPoolExecutor
+    payload = request.get_json(silent=True) or {}
+    d = load_data()
+    raw_text = payload.get('ips') if 'ips' in payload else d.get('ips', '')
+    apply_save = bool(payload.get('apply', True))
+    drop_dead = bool(payload.get('drop_dead', True))
+    timeout_sec = min(max(float(payload.get('timeout', 2.5)), 0.8), 6.0)
+
+    lines = [x.strip() for x in str(raw_text or '').splitlines() if x.strip() and IP_SEPARATOR not in x and "#####" not in x]
+    # Deduplicate preserving order; cap at 120 IPs per run for responsiveness
+    uniq_ips = list(dict.fromkeys(lines))[:120]
+    if not uniq_ips:
+        return jsonify({"status": "error", "msg": "优选 IP 列表为空"}), 400
+
+    def probe_ip(entry):
+        host, custom_port = split_host_port(entry, default_port=443)
+        port = int(custom_port or 443)
+        t0 = time.monotonic()
+        try:
+            with socket.create_connection((host, port), timeout=timeout_sec) as sock:
+                ms = round((time.monotonic() - t0) * 1000, 1)
+                return {"ip": entry, "host": host, "port": port, "ok": True, "ms": ms}
+        except Exception as e:
+            return {"ip": entry, "host": host, "port": port, "ok": False, "ms": None, "err": str(e)[:60]}
+
+    with ThreadPoolExecutor(max_workers=min(24, len(uniq_ips))) as ex:
+        results = list(ex.map(probe_ip, uniq_ips))
+
+    alive = sorted([r for r in results if r['ok']], key=lambda r: r['ms'])
+    dead = [r for r in results if not r['ok']]
+
+    new_ips_text = d.get('ips', '')
+    if apply_save and alive:
+        ordered = [r['ip'] for r in alive]
+        if not drop_dead:
+            ordered.extend([r['ip'] for r in dead])
+        d['ips'] = "\n".join(ordered)
+        save_data(d)
+        new_ips_text = d['ips']
+        write_log(f"Online IP Test: {len(alive)}/{len(uniq_ips)} alive, fastest {alive[0]['ip']} ({alive[0]['ms']}ms)")
+
+    return jsonify({
+        "status": "success",
+        "tested": len(uniq_ips),
+        "alive_count": len(alive),
+        "dead_count": len(dead),
+        "results": alive + dead,
+        "ips": new_ips_text,
+    })
+
 
 @app.route('/api/logs', methods=['GET'])
 def api_logs():
@@ -3300,15 +3594,56 @@ def sub():
     if SUB_TOKEN_CHECK and token != correct_token: return "Access Denied", 403
     
     nodes = d.get('cached_nodes', [])
-    # 协议排序：同一订阅源内 UDP(hy2/tuic) 优先，Reality/TCP 排后（2026-11 由 rn-usa 下发）
-    _proto_rank = {'tuic': 0, 'hysteria2': 1}
+    cfg = d.get('config', {})
+
+    # 协议排序：同一订阅源内 UDP(hy2/tuic) 优先，XHTTP-H3 优先于经典 WS，其余排后
+    def _node_proto_rank(_n):
+        if not isinstance(_n, dict):
+            return 9
+        t = _n.get('type', '')
+        net = _n.get('network', '')
+        if t == 'tuic':
+            return 0
+        if t == 'hysteria2':
+            return 1
+        if t == 'vless' and net in ('xhttp', 'splithttp'):
+            return 2
+        if t == 'vless' and _n.get('reality'):
+            return 3
+        return 4
+
     _tag_rank = {}
     for _n in nodes:
         _t = _n.get('_tag', '') if isinstance(_n, dict) else ''
         if _t not in _tag_rank:
             _tag_rank[_t] = len(_tag_rank)
-    nodes = sorted(nodes, key=lambda _n: (_tag_rank.get(_n.get('_tag', '') if isinstance(_n, dict) else '', 999),
-                                          _proto_rank.get(_n.get('type', '') if isinstance(_n, dict) else '', 2)))
+    nodes = sorted(nodes, key=lambda _n: (_tag_rank.get(_n.get('_tag', '') if isinstance(_n, dict) else '', 999), _node_proto_rank(_n)))
+
+    # 流量超限熔断与离线直连节点自动过滤映射
+    ignore_quota = request.args.get('ignore_quota') == '1'
+    quota_auto_pause = bool(cfg.get('quota_auto_pause', False)) and not ignore_quota
+    quota_threshold = int(cfg.get('quota_pause_threshold', 98) or 98)
+    auto_skip_unhealthy = bool(cfg.get('auto_skip_unhealthy', False)) and (request.args.get('include_unhealthy') != '1')
+    allow_xhttp_sb = request.args.get('allow_xhttp') in ('1', 'true', 'yes')
+
+    skipped_tags = set()
+    for sub in d.get('remote_subs', []):
+        if not isinstance(sub, dict):
+            continue
+        stag = str(sub.get('tag', '')).strip()
+        if not stag:
+            continue
+        if quota_auto_pause:
+            inf = sub.get('info')
+            if isinstance(inf, dict) and inf.get('has_total') and int(inf.get('percent', 0) or 0) >= quota_threshold:
+                skipped_tags.add(stag)
+                continue
+        if auto_skip_unhealthy and not sub.get('enabled', True):
+            vh = sub.get('vps_health')
+            if isinstance(vh, dict):
+                if vh.get('singbox_running') is False or vh.get('cn_ok') is False or vh.get('status') == 'error':
+                    skipped_tags.add(stag)
+
     raw_ips = d.get('ips', '').splitlines()
     ips = [x.strip() for x in raw_ips if x.strip() and IP_SEPARATOR not in x and "#####" not in x]
     
@@ -3322,7 +3657,7 @@ def sub():
     if argo_80_arg != '':
         argo_80_on = str(argo_80_arg).lower() in ('1', 'true', 'yes', 'on')
     else:
-        argo_80_on = bool(d.get('config', {}).get('argo_80', False))
+        argo_80_on = bool(cfg.get('argo_80', False))
     
     final_list = []
     pool = ips
@@ -3340,7 +3675,7 @@ def sub():
         if flag in ['clash', 'openclash', 'meta']:
             obj = gen_clash(node_obj, eff_ip, eff_port, eff_name)
         elif flag == 'singbox':
-            obj = gen_singbox(node_obj, eff_ip, eff_port, eff_name)
+            obj = gen_singbox(node_obj, eff_ip, eff_port, eff_name, allow_xhttp=allow_xhttp_sb)
         else:
             obj = gen_uri(node_obj, eff_ip, eff_port, eff_name)
         if obj:
@@ -3351,6 +3686,8 @@ def sub():
         name = n.get('name', 'node')
         
         tag = n.get('_tag', '')
+        if tag and tag in skipped_tags:
+            continue
         clean_name = n.get('_clean_name', '')
         search_target = f"{name} {tag} {clean_name}"
         
@@ -3368,13 +3705,18 @@ def sub():
         is_cf_expanded = False
         if not raw_mode:
             is_opt_enable = n.get('_opt', True)
-            is_protocol_support = n['type'] in ['vless', 'vmess', 'trojan'] and n.get('network') in ['ws', 'grpc']
+            is_protocol_support = n['type'] in ['vless', 'vmess', 'trojan'] and n.get('network') in ['ws', 'grpc', 'xhttp', 'splithttp']
             if n.get('reality'): is_protocol_support = False
             
             if is_opt_enable and is_protocol_support and ips:
                 target_ips = pool
                 is_cf_expanded = True
-        
+
+        # 判断节点是否启用 HTTP/3 (QUIC)，H3 必须走 TLS/HTTPS 端口，绝不可降级为明文 HTTP 80 端口
+        _alpn_raw = n.get('alpn') or []
+        _alpn_str = ','.join(str(x).lower() for x in _alpn_raw) if isinstance(_alpn_raw, (list, tuple)) else str(_alpn_raw).lower()
+        is_h3_node = ('h3' in _alpn_str) or (n.get('network') in ('xhttp', 'splithttp') and bool(n.get('tls')))
+
         for i, ip_str in enumerate(target_ips):
             ip = None; port = None; custom_port = None
             if ip_str:
@@ -3393,6 +3735,9 @@ def sub():
 
             n_eff = n
             if is_cf_expanded and custom_port and int(custom_port) in CF_HTTP_PORTS and n.get('tls'):
+                if is_h3_node:
+                    # H3/XHTTP+TLS 节点跳过明文 HTTP 端口，防止产出不可用的 80 端口 QUIC/TLS 节点
+                    continue
                 n_eff = copy.deepcopy(n)
                 if not n_eff.get('ws-host') and n_eff.get('sni'):
                     n_eff['ws-host'] = n_eff['sni']
@@ -3402,7 +3747,7 @@ def sub():
             _emit_node(n_eff, ip, port, node_name)
             if len(final_list) >= MAX_NODES_OUTPUT: break
 
-            if is_cf_expanded and argo_80_on and not custom_port and n.get('tls') and n.get('network') == 'ws':
+            if is_cf_expanded and argo_80_on and not custom_port and n.get('tls') and n.get('network') == 'ws' and not is_h3_node:
                 n_80 = copy.deepcopy(n)
                 if not n_80.get('ws-host') and n_80.get('sni'):
                     n_80['ws-host'] = n_80['sni']

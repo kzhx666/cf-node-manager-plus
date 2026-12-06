@@ -10,7 +10,21 @@
 
 ---
 
-## 最新版本更新说明（v43.30 企业级安全加固版）
+## 最新版本更新说明（v44.00 XHTTP+H3 与三项目生态闭环版）
+
+- **⚡ 全链路支持 `VLESS + XHTTP + H3 + stream-up`**：
+  - 完整解析与生成 `vless://...?type=xhttp&alpn=h3&mode=stream-up` 链接与 Mihomo / Clash.Meta `xhttp-opts` YAML 配置；
+  - 支持对 `xhttp` 节点自动展开 Cloudflare 优选 IP，且智能保护 `alpn=h3` 节点绝不被误降级到明文 HTTP 80 端口；
+  - `/sub?flag=singbox` 默认安全跳过上游 Sing-box 暂未支持的 `xhttp` 节点防止客户端报错，传入 `&allow_xhttp=1` 可为扩展内核完整输出 `xhttp` 传输配置；
+- **🔗 三项目生态闭环联动**：
+  - `/api/push_nodes` 自动接收并持久化 `sb-install-plus` / `vps-cluster-manager` 推送的探针 ID、流量配额、到期日与主机元数据，免去二次手工绑定；
+  - 新增 `GET /api/sources`、`POST /api/ecosystem/sync_config`、`POST /api/ecosystem/health_sync`，支持集群面板一键同步 Komari 探针配置与各 VPS 在线/国内探活/送中状态，并在订阅行实时展示健康状态徽章与集群面板快捷跳转；
+- **🩺 在线优选 IP 测活与智能熔断**：
+  - 优选 IP 卡片新增「🩺 在线测活排序」按钮（`POST /api/test_ips`），并发探测 443 端口连通性，自动剔除死 IP 并按延迟升序排列；
+  - 新增「流量超限自动熔断」与「故障/被墙直连节点自动静默过滤」（仅暂停失联的直连本机订阅，保留 CF Argo 优选节点兜底）；
+- **🔐 安全修复与加固**：修复 `/api/auth/change_password` 缺少返回值导致的 500 报错，彻底移除明文 `auth` Cookie 写入，全面采用 HMAC-SHA256 签名 `auth_session` Cookie。
+
+### 历史更新说明（v43.30 企业级安全加固版）
 
 - **🛡️ 独立现代化安全登录网关**：采用独立赛博深色玻璃拟态登录界面，支持密码显隐切换与 30 天持久免密登录；
 - **🔐 HMAC-SHA256 签名鉴权**：全面升级鉴权机制，采用加密 HMAC 签名凭据替代原始明文密码 Cookie，防篡改防重放；

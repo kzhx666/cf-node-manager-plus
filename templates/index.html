@@ -1004,7 +1004,15 @@
         .proto-snell { background: rgba(20, 184, 166, 0.2); color: #2dd4bf; }
         .proto-ss { background: rgba(16, 185, 129, 0.2); color: #34d399; }
         .proto-ws { background: rgba(6, 182, 212, 0.2); color: #22d3ee; }
+        .proto-xhttp { background: linear-gradient(135deg, rgba(6, 182, 212, 0.25), rgba(16, 185, 129, 0.25)); color: #5eead4; border: 1px solid rgba(94, 234, 212, 0.35); }
         .proto-other { background: rgba(156, 163, 175, 0.2); color: #d1d5db; }
+        .vps-health-pill {
+            display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+            border-radius: 12px; font-size: 0.7rem; font-weight: 600; white-space: nowrap; flex-shrink: 0;
+        }
+        .vps-health-ok { background: rgba(16, 185, 129, 0.14); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.28); }
+        .vps-health-warn { background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.28); }
+        .vps-health-bad { background: rgba(239, 68, 68, 0.14); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.28); }
     </style>
 </head>
 <body>
@@ -1017,9 +1025,12 @@
         <div class="brand-wrapper">
             <div class="brand-icon">⚡</div>
             <div class="brand-title">CF<span>优选Pro</span></div>
-            <div class="version-badge">v43.00</div>
+            <div class="version-badge">v44.00</div>
         </div>
         <div class="nav-actions">
+            {% if data.config.cluster_panel_url %}
+            <a href="{{ data.config.cluster_panel_url }}" target="_blank" rel="noopener" class="btn btn-ghost btn-sm" title="跳转至多 VPS 集群管理面板 (vps-cluster-manager)" style="color: #38bdf8;">🖥️ 集群面板</a>
+            {% endif %}
             <button type="button" class="btn btn-ghost btn-sm" onclick="openBackupModal()" title="系统配置备份与还原">💾 备份还原</button>
             <button type="button" class="btn btn-ghost btn-sm" onclick="toggleTheme()" title="切换明暗主题">🌓 主题</button>
             <button type="button" class="btn btn-ghost btn-sm" onclick="openChangePasswordModal()" title="设置私密管理入口、防扫描隐蔽模式与管理员密码">🛡️ 安全与私密入口</button>
@@ -1106,7 +1117,8 @@
         <div class="card">
             <div class="card-header">
                 <span class="card-title">📡 Cloudflare 优选 IP 库</span>
-                <div style="display:flex; gap:8px;">
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" id="btnTestIps" class="btn btn-ghost btn-sm" onclick="testAndSortIPs()" title="在线并发探测列表中全部优选 IP 的 443 端口连通性与延迟，自动剔除失效 IP 并按延迟升序排列">🩺 在线测活排序</button>
                     <button type="button" class="btn btn-ghost btn-sm" onclick="openSpeedTestModal()">📋 测速导入</button>
                     <button type="button" class="btn btn-ghost btn-sm" onclick="dedupIPs()">✨ 一键去重</button>
                 </div>
@@ -1232,6 +1244,20 @@
                             <span style="opacity: 0.7;">({{ sub.info.expire }})</span>
                             {% endif %}
                         </div>
+                        {% endif %}
+
+                        {% if sub.vps_health %}
+                        {% set vh = sub.vps_health %}
+                        <span class="vps-health-pill {% if vh.status == 'error' or vh.singbox_running == false %}vps-health-bad{% elif vh.cn_ok == false %}vps-health-warn{% else %}vps-health-ok{% endif %}" onclick="event.stopPropagation()" title="来自集群面板同步 ({{ vh.synced_at or '' }}) | 主机: {{ vh.host or '-' }} | Argo: {{ vh.argo_transport or '-' }}">
+                            {% if vh.status == 'error' or vh.singbox_running == false %}🔴 离线
+                            {% elif vh.cn_ok == false %}⚠️ 墙/不可达
+                            {% elif vh.cn_ms %}🟢 CN {{ vh.cn_ms }}ms
+                            {% else %}🟢 在线{% endif %}
+                            {% if vh.argo_transport == 'xhttp' or vh.argo_transport == 'both' %} · H3{% endif %}
+                        </span>
+                        {% endif %}
+                        {% if sub.expire %}
+                        <span class="vps-health-pill vps-health-warn" onclick="event.stopPropagation()" title="VPS 到期日期">📅 {{ sub.expire[:10] }}</span>
                         {% endif %}
 
                         <div class="actions" onclick="event.stopPropagation()" style="display: flex; gap: 4px; align-items: center;">
@@ -1367,6 +1393,38 @@
                         </div>
                         <div style="font-size: 0.72rem; color: var(--text-muted); margin-top: 6px;">
                             💡 提示：填写您的 Komari 探针面板地址后，在上方各订阅节点的分组设置中，填入对应服务器的 <strong>节点名称（如 Tokyo-01、首尔等）</strong> 或 <strong>UUID</strong>，即可自动读取进出网卡累计真实流量！
+                        </div>
+                    </div>
+                    <div style="grid-column: span 2; background: rgba(16, 185, 129, 0.05); padding: 14px; border-radius: var(--radius-sm); border: 1px dashed rgba(16, 185, 129, 0.35);">
+                        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; flex-wrap: wrap; gap: 6px;">
+                            <span style="font-size: 0.85rem; font-weight: 700; color: #34d399;">🔗 三项目生态联动与智能熔断策略</span>
+                            <span style="font-size: 0.74rem; color: var(--text-muted);">联动 vps-cluster-manager 健康状态 &amp; Komari 实时配额</span>
+                        </div>
+                        <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px;">
+                            <div>
+                                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                                    <input type="checkbox" name="cfg_quota_auto_pause" value="1" {% if data.config.quota_auto_pause %}checked{% endif %} style="accent-color: var(--primary); width: 16px; height: 16px;">
+                                    <span style="font-size: 0.82rem; font-weight: 600;">流量超限自动熔断下线</span>
+                                </label>
+                                <div style="display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 0.76rem; color: var(--text-sec);">
+                                    <span>熔断阈值 (%):</span>
+                                    <input type="number" name="cfg_quota_pause_threshold" value="{{ data.config.quota_pause_threshold or 98 }}" min="50" max="100" style="width: 72px; padding: 3px 6px;">
+                                    <span style="color: var(--text-muted);">达到阈值时 /sub 自动暂停下发该 VPS</span>
+                                </div>
+                            </div>
+                            <div>
+                                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                                    <input type="checkbox" name="cfg_auto_skip_unhealthy" value="1" {% if data.config.auto_skip_unhealthy %}checked{% endif %} style="accent-color: var(--primary); width: 16px; height: 16px;">
+                                    <span style="font-size: 0.82rem; font-weight: 600;">故障/被墙直连节点自动静默过滤</span>
+                                </label>
+                                <div style="font-size: 0.74rem; color: var(--text-muted); margin-top: 6px; line-height: 1.4;">
+                                    当集群面板上报某 VPS 离线或国内探活不可达时，仅暂停其直连(本机)节点，保留其 CF Argo 优选节点兜底！
+                                </div>
+                            </div>
+                            <div style="grid-column: span 2;">
+                                <label style="font-size: 0.8rem; font-weight: 600; color: var(--text-sec); display: block; margin-bottom: 4px;">集群管理面板地址 (vps-cluster-manager URL，可选)</label>
+                                <input type="text" name="cfg_cluster_panel_url" value="{{ data.config.cluster_panel_url or '' }}" placeholder="例如: https://cluster.yourdomain.com (顶部导航栏自动显示快捷跳转按钮)">
+                            </div>
                         </div>
                     </div>
                     <div style="grid-column: span 2;">
@@ -3082,6 +3140,7 @@
 
     function getNodeCategory(n) {
         if (n.type === 'vless' && n.reality) return 'REALITY';
+        if (n.type === 'vless' && (n.network === 'xhttp' || n.network === 'splithttp')) return 'VLESS-XHTTP-H3';
         if (n.type === 'vless' && n.network === 'ws') return 'VLESS-WS';
         return (n.type || 'other').toUpperCase();
     }
@@ -3133,6 +3192,11 @@
             if (n.type === 'vless' && n.reality) {
                 protoClass = 'proto-vless';
                 badgeText = 'VLESS-Reality';
+            } else if (n.type === 'vless' && (n.network === 'xhttp' || n.network === 'splithttp')) {
+                protoClass = 'proto-xhttp';
+                const xm = n['xhttp-mode'] || 'stream-up';
+                const alpnStr = Array.isArray(n.alpn) ? n.alpn.join(',') : (n.alpn || 'h3');
+                badgeText = `VLESS-XHTTP (${alpnStr}/${xm})`;
             } else if (n.type === 'vless' && n.network === 'ws') {
                 protoClass = 'proto-ws';
                 badgeText = 'VLESS-WS (Argo)';
@@ -3202,8 +3266,43 @@
         document.getElementById('logBtn').innerText = logPaused ? '▶️ 继续刷新' : '⏸️ 暂停刷新';
     }
 
-    // Status polling
+    // 在线并发测活并按延迟排序 CF 优选 IP
+    async function testAndSortIPs() {
+        const ipArea = document.getElementById('ips_area');
+        const btn = document.getElementById('btnTestIps');
+        const ipsText = ipArea ? ipArea.value.trim() : '';
+        if (!ipsText) {
+            showToast("优选 IP 列表为空，请先抓取或填写 IP", "⚠️");
+            return;
+        }
+        if (btn) { btn.disabled = true; btn.innerText = "⏳ 测活排序中..."; }
+        showToast("正在并发探测优选 IP 连通性与延迟...", "🩺");
+        try {
+            const res = await fetch('/api/test_ips', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ ips: ipsText, apply: true, drop_dead: true, timeout: 2.5 })
+            });
+            const d = await res.json();
+            if (d.status === 'success') {
+                if (d.alive_count > 0 && ipArea && d.ips) {
+                    ipArea.value = d.ips;
+                }
+                const topMs = (d.results && d.results[0] && d.results[0].ok) ? `，最快 ${d.results[0].ip} (${d.results[0].ms}ms)` : '';
+                showToast(`测活完成: 存活 ${d.alive_count}/${d.tested} 个，已剔除 ${d.dead_count} 个失效 IP${topMs}`, "✅");
+            } else {
+                showToast("测活失败: " + (d.msg || "未知错误"), "❌");
+            }
+        } catch (e) {
+            showToast("测活请求异常: " + e.message, "❌");
+        } finally {
+            if (btn) { btn.disabled = false; btn.innerText = "🩺 在线测活排序"; }
+        }
+    }
+
+    // Status polling (pause when tab is hidden)
     setInterval(() => {
+        if (document.hidden) return;
         fetch('/api/status').then(r => r.json()).then(d => {
             const ipEl = document.getElementById('ip-count-val');
             const nodeEl = document.getElementById('node-count-val');
