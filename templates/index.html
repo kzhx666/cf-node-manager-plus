@@ -1397,34 +1397,12 @@
                     </div>
                     <div style="grid-column: span 2; background: rgba(16, 185, 129, 0.05); padding: 14px; border-radius: var(--radius-sm); border: 1px dashed rgba(16, 185, 129, 0.35);">
                         <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; flex-wrap: wrap; gap: 6px;">
-                            <span style="font-size: 0.85rem; font-weight: 700; color: #34d399;">🔗 三项目生态联动与智能熔断策略</span>
-                            <span style="font-size: 0.74rem; color: var(--text-muted);">联动 vps-cluster-manager 健康状态 &amp; Komari 实时配额</span>
+                            <span style="font-size: 0.85rem; font-weight: 700; color: #34d399;">🔗 三项目生态联动配置</span>
+                            <span style="font-size: 0.74rem; color: var(--text-muted);">联动 vps-cluster-manager 集群控制台快捷跳转与健康状态回显</span>
                         </div>
-                        <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px;">
-                            <div>
-                                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                                    <input type="checkbox" name="cfg_quota_auto_pause" value="1" {% if data.config.quota_auto_pause %}checked{% endif %} style="accent-color: var(--primary); width: 16px; height: 16px;">
-                                    <span style="font-size: 0.82rem; font-weight: 600;">流量超限自动熔断下线</span>
-                                </label>
-                                <div style="display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 0.76rem; color: var(--text-sec);">
-                                    <span>熔断阈值 (%):</span>
-                                    <input type="number" name="cfg_quota_pause_threshold" value="{{ data.config.quota_pause_threshold or 98 }}" min="50" max="100" style="width: 72px; padding: 3px 6px;">
-                                    <span style="color: var(--text-muted);">达到阈值时 /sub 自动暂停下发该 VPS</span>
-                                </div>
-                            </div>
-                            <div>
-                                <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                                    <input type="checkbox" name="cfg_auto_skip_unhealthy" value="1" {% if data.config.auto_skip_unhealthy %}checked{% endif %} style="accent-color: var(--primary); width: 16px; height: 16px;">
-                                    <span style="font-size: 0.82rem; font-weight: 600;">故障/被墙直连节点自动静默过滤</span>
-                                </label>
-                                <div style="font-size: 0.74rem; color: var(--text-muted); margin-top: 6px; line-height: 1.4;">
-                                    当集群面板上报某 VPS 离线或国内探活不可达时，仅暂停其直连(本机)节点，保留其 CF Argo 优选节点兜底！
-                                </div>
-                            </div>
-                            <div style="grid-column: span 2;">
-                                <label style="font-size: 0.8rem; font-weight: 600; color: var(--text-sec); display: block; margin-bottom: 4px;">集群管理面板地址 (vps-cluster-manager URL，可选)</label>
-                                <input type="text" name="cfg_cluster_panel_url" value="{{ data.config.cluster_panel_url or '' }}" placeholder="例如: https://cluster.yourdomain.com (顶部导航栏自动显示快捷跳转按钮)">
-                            </div>
+                        <div>
+                            <label style="font-size: 0.8rem; font-weight: 600; color: var(--text-sec); display: block; margin-bottom: 4px;">集群管理面板地址 (vps-cluster-manager URL，可选)</label>
+                            <input type="text" name="cfg_cluster_panel_url" value="{{ data.config.cluster_panel_url or '' }}" placeholder="例如: https://cluster.yourdomain.com (顶部导航栏自动显示快捷跳转按钮)">
                         </div>
                     </div>
                     <div style="grid-column: span 2;">

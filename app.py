@@ -2774,13 +2774,6 @@ def save():
 
     d['config']['stealth_mode'] = (request.form.get('cfg_stealth_mode') == '1' or str(request.form.get('cfg_stealth_mode', '')).lower() in ('true', 'yes', 'on'))
     d['config']['argo_80'] = (request.form.get('cfg_argo_80') == '1' or str(request.form.get('cfg_argo_80', '')).lower() in ('true', 'yes', 'on'))
-    d['config']['quota_auto_pause'] = (request.form.get('cfg_quota_auto_pause') == '1' or str(request.form.get('cfg_quota_auto_pause', '')).lower() in ('true', 'yes', 'on'))
-    try:
-        q_th = int(request.form.get('cfg_quota_pause_threshold', d['config'].get('quota_pause_threshold', 98)))
-        d['config']['quota_pause_threshold'] = max(50, min(100, q_th))
-    except Exception:
-        d['config']['quota_pause_threshold'] = 98
-    d['config']['auto_skip_unhealthy'] = (request.form.get('cfg_auto_skip_unhealthy') == '1' or str(request.form.get('cfg_auto_skip_unhealthy', '')).lower() in ('true', 'yes', 'on'))
     if 'cfg_cluster_panel_url' in request.form:
         d['config']['cluster_panel_url'] = request.form.get('cfg_cluster_panel_url', '').strip().rstrip('/')
 
@@ -3619,30 +3612,7 @@ def sub():
             _tag_rank[_t] = len(_tag_rank)
     nodes = sorted(nodes, key=lambda _n: (_tag_rank.get(_n.get('_tag', '') if isinstance(_n, dict) else '', 999), _node_proto_rank(_n)))
 
-    # 流量超限熔断与离线直连节点自动过滤映射
-    ignore_quota = request.args.get('ignore_quota') == '1'
-    quota_auto_pause = bool(cfg.get('quota_auto_pause', False)) and not ignore_quota
-    quota_threshold = int(cfg.get('quota_pause_threshold', 98) or 98)
-    auto_skip_unhealthy = bool(cfg.get('auto_skip_unhealthy', False)) and (request.args.get('include_unhealthy') != '1')
     allow_xhttp_sb = request.args.get('allow_xhttp') in ('1', 'true', 'yes')
-
-    skipped_tags = set()
-    for sub in d.get('remote_subs', []):
-        if not isinstance(sub, dict):
-            continue
-        stag = str(sub.get('tag', '')).strip()
-        if not stag:
-            continue
-        if quota_auto_pause:
-            inf = sub.get('info')
-            if isinstance(inf, dict) and inf.get('has_total') and int(inf.get('percent', 0) or 0) >= quota_threshold:
-                skipped_tags.add(stag)
-                continue
-        if auto_skip_unhealthy and not sub.get('enabled', True):
-            vh = sub.get('vps_health')
-            if isinstance(vh, dict):
-                if vh.get('singbox_running') is False or vh.get('cn_ok') is False or vh.get('status') == 'error':
-                    skipped_tags.add(stag)
 
     raw_ips = d.get('ips', '').splitlines()
     ips = [x.strip() for x in raw_ips if x.strip() and IP_SEPARATOR not in x and "#####" not in x]
@@ -3686,8 +3656,6 @@ def sub():
         name = n.get('name', 'node')
         
         tag = n.get('_tag', '')
-        if tag and tag in skipped_tags:
-            continue
         clean_name = n.get('_clean_name', '')
         search_target = f"{name} {tag} {clean_name}"
         

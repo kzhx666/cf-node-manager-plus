@@ -19,9 +19,8 @@
 - **🔗 三项目生态闭环联动**：
   - `/api/push_nodes` 自动接收并持久化 `sb-install-plus` / `vps-cluster-manager` 推送的探针 ID、流量配额、到期日与主机元数据，免去二次手工绑定；
   - 新增 `GET /api/sources`、`POST /api/ecosystem/sync_config`、`POST /api/ecosystem/health_sync`，支持集群面板一键同步 Komari 探针配置与各 VPS 在线/国内探活/送中状态，并在订阅行实时展示健康状态徽章与集群面板快捷跳转；
-- **🩺 在线优选 IP 测活与智能熔断**：
+- **🩺 在线优选 IP 测活排序**：
   - 优选 IP 卡片新增「🩺 在线测活排序」按钮（`POST /api/test_ips`），并发探测 443 端口连通性，自动剔除死 IP 并按延迟升序排列；
-  - 新增「流量超限自动熔断」与「故障/被墙直连节点自动静默过滤」（仅暂停失联的直连本机订阅，保留 CF Argo 优选节点兜底）；
 - **🔐 安全修复与加固**：修复 `/api/auth/change_password` 缺少返回值导致的 500 报错，彻底移除明文 `auth` Cookie 写入，全面采用 HMAC-SHA256 签名 `auth_session` Cookie。
 
 ### 历史更新说明（v43.30 企业级安全加固版）
