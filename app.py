@@ -1221,6 +1221,8 @@ def clash_to_internal(p):
             node['ports'] = str(p.get('mport'))
         if p.get('up'): node['up_mbps'] = p.get('up')
         if p.get('down'): node['down_mbps'] = p.get('down')
+        if p.get('upmbps'): node['up_mbps'] = p.get('upmbps')
+        if p.get('downmbps'): node['down_mbps'] = p.get('downmbps')
         
     elif t == 'tuic':
         node['uuid'] = p.get('uuid', '')
@@ -1598,6 +1600,11 @@ def parse_uri(uri):
                 "sni": q.get('sni', [''])[0],
                 "alpn": q.get('alpn', ['h3'])[0],
             }
+            # Brutal带宽: 解析 upmbps/downmbps -> up_mbps/down_mbps
+            if q.get('upmbps'): b["up_mbps"] = q['upmbps'][0]
+            if q.get('downmbps'): b["down_mbps"] = q['downmbps'][0]
+            if q.get('up_mbps'): b["up_mbps"] = q['up_mbps'][0]
+            if q.get('down_mbps'): b["down_mbps"] = q['down_mbps'][0]
 
             if q.get('obfs', [''])[0]:
                 b["obfs"] = q.get('obfs', [''])[0]
@@ -1857,6 +1864,8 @@ def gen_uri(n, ip=None, port=None, name=None):
         skip_cert = n.get('skip-cert-verify') or is_ip_server or (sni and server_str != sni)
 
         p = {'sni': sni, 'alpn': n.get('alpn', 'h3')}
+        if n.get('up_mbps'): p['upmbps'] = n['up_mbps']
+        if n.get('down_mbps'): p['downmbps'] = n['down_mbps']
         if n.get('obfs'):
             p['obfs'] = n['obfs']
             p['obfs-password'] = n.get('obfs-password') or n.get('obfs_password') or ''
@@ -2576,6 +2585,15 @@ def require_auth():
     # 其他所有未授权路径（包括旧私密路径、/login、/admin_login、未知探测路径等）一律返回 404！
     # 绝不 302 重定向到新私密路径（重定向会直接向扫描器泄露新私密路径，且让旧路径表现为依旧生效）
     return "404 Not Found", 404
+
+@app.route('/theme-aurora.css')
+def theme_aurora_css():
+    css_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'aurora-theme.css')
+    if not os.path.exists(css_path):
+        return "404 Not Found", 404
+    resp = make_response(send_file(css_path, mimetype='text/css'))
+    resp.headers['Cache-Control'] = 'no-cache, max-age=0'
+    return resp
 
 @app.route('/')
 def root():
@@ -3623,11 +3641,8 @@ def sub():
     filter_kw = request.args.get('filter', '')
     exclude_kw = request.args.get('exclude', '')
     ipver = request.args.get('ipver', '').strip()
-    argo_80_arg = request.args.get('argo_80', '')
-    if argo_80_arg != '':
-        argo_80_on = str(argo_80_arg).lower() in ('1', 'true', 'yes', 'on')
-    else:
-        argo_80_on = bool(cfg.get('argo_80', False))
+    # argo_80 URL参数已废弃: 不再允许客户端URL覆盖全局开关,彻底关闭80端口优选节点
+    argo_80_on = bool(d.get('config', {}).get('argo_80', False))
     
     final_list = []
     pool = ips
