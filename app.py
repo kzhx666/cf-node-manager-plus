@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import json, base64, urllib.parse, os, copy, datetime, re, random, threading, time, socket, shutil, glob, asyncio, logging, zipfile, io, binascii, ssl
-import hmac, hashlib, uuid, sys, ipaddress
+import hmac, hashlib, uuid, sys, ipaddress, secrets
 
 CF_HTTP_PORTS = {80, 8080, 8880, 2052, 2082, 2086, 2095}
 
@@ -18,6 +18,11 @@ def is_ipv6_host(host):
 DEFAULT_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 DATA_DIR = os.environ.get("DATA_DIR", "/app/data" if os.path.exists("/app/data") else DEFAULT_DATA_DIR)
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
+
+try:
+    os.umask(0o077)
+except Exception:
+    pass
 WEB_PASSWORD = os.environ.get("WEB_PASSWORD", "admin")
 LOGIN_PATH = "admin_login"
 
@@ -83,7 +88,11 @@ GEOIP_DB = os.path.join(DATA_DIR, "Country.mmdb")
 LOG_FILE = os.path.join(DATA_DIR, "app.log")
 
 MAX_NODES_OUTPUT = 5000
-DATA_LOCK = threading.Lock()
+DATA_LOCK = threading.RLock()
+SYNC_LOCK = threading.Lock()
+CACHE_LOCK = threading.Lock()
+_DATA_MEM_CACHE = None
+_DATA_MEM_MTIME = 0.0
 IS_SYNCING = False 
 SUB_TOKEN_CHECK = True
 IP_SEPARATOR = "##### ⬇️ 自动获取 (请写在横线上面) ⬇️ #####"
@@ -210,12 +219,66 @@ DEFAULT_SINGBOX_TPL = json.dumps({
 
 if not os.path.exists(DATA_DIR): os.makedirs(DATA_DIR, exist_ok=True)
 
+def _chmod_600(p):
+    try:
+        if os.name != 'nt' and os.path.exists(p):
+            os.chmod(p, 0o600)
+    except Exception:
+        pass
+
+
+def _is_disallowed_target_host(host_str):
+    """Block loopback, link-local (169.254.169.254 cloud metadata), RFC1918 private, and multicast/reserved targets."""
+    h = str(host_str or '').strip().strip('[]').lower()
+    if not h or h in ('localhost', 'localhost.localdomain', 'metadata.google.internal'):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(h)
+        return bool(
+            ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_private
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(h, None)
+            for info in infos:
+                addr = info[4][0]
+                ip_obj = ipaddress.ip_address(addr.split('%', 1)[0])
+                if (
+                    ip_obj.is_loopback
+                    or ip_obj.is_link_local
+                    or ip_obj.is_private
+                    or ip_obj.is_multicast
+                    or ip_obj.is_reserved
+                    or ip_obj.is_unspecified
+                ):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def write_log(msg):
     t = datetime.datetime.now().strftime("%m-%d %H:%M:%S")
     print(f"[{t}] {msg}", flush=True)
     try:
-        with open(LOG_FILE, 'a', encoding='utf-8') as f: f.write(f"[{t}] {msg}\n")
-    except: pass
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 2 * 1024 * 1024:
+            with open(LOG_FILE, 'rb') as rf:
+                rf.seek(-1024 * 1024, os.SEEK_END)
+                tail = rf.read()
+            nl = tail.find(b'\n')
+            if nl != -1:
+                tail = tail[nl + 1:]
+            with open(LOG_FILE, 'wb') as wf:
+                wf.write(tail)
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write(f"[{t}] {msg}\n")
+    except Exception:
+        pass
 
 def init_geoip():
     if not os.path.exists(GEOIP_DB) and requests:
@@ -224,19 +287,25 @@ def init_geoip():
             if r.status_code == 200:
                 with open(GEOIP_DB, 'wb') as f: f.write(r.content)
         except: pass
-threading.Thread(target=init_geoip).start()
+threading.Thread(target=init_geoip, daemon=True).start()
 
 DOMAIN_CACHE = {}
 if os.path.exists(CACHE_FILE):
     try: 
-        with open(CACHE_FILE, 'r') as f: DOMAIN_CACHE = json.load(f)
+        with open(CACHE_FILE, 'r', encoding='utf-8') as f: DOMAIN_CACHE = json.load(f)
     except: pass
 def save_cache():
-    try: 
-        with open(CACHE_FILE, 'w') as f: json.dump(DOMAIN_CACHE, f)
-    except: pass
+    with CACHE_LOCK:
+        try:
+            tmp_c = CACHE_FILE + ".tmp"
+            with open(tmp_c, 'w', encoding='utf-8') as f:
+                json.dump(dict(DOMAIN_CACHE), f)
+            os.replace(tmp_c, CACHE_FILE)
+        except Exception:
+            pass
 
 def load_data():
+    global _DATA_MEM_CACHE, _DATA_MEM_MTIME
     default_conf = {
         "ips": DEFAULT_IPS,
         "remote_subs": [],
@@ -253,7 +322,7 @@ def load_data():
             "threads": 8,
             "timeout": 20,
             "ua": "v2rayNG/1.8.5",
-            "sub_token": WEB_PASSWORD,
+            "sub_token": secrets.token_urlsafe(24),
             "web_password": WEB_PASSWORD,
             "login_path": LOGIN_PATH,
             "stealth_mode": False,
@@ -268,17 +337,38 @@ def load_data():
     }
     with DATA_LOCK:
         if not os.path.exists(DATA_FILE):
-            if os.path.exists(BACKUP_FILE): shutil.copy2(BACKUP_FILE, DATA_FILE)
-            else: return default_conf
+            if os.path.exists(BACKUP_FILE):
+                shutil.copy2(BACKUP_FILE, DATA_FILE)
+                _chmod_600(DATA_FILE)
+            else:
+                # 首次启动：默认配置必须落盘，否则 sub_token 等随机值每次调用都会重新生成，
+                # 导致订阅链接与鉴权结果前后不一致。
+                try:
+                    _tmp0 = DATA_FILE + ".boot.tmp"
+                    _fd0 = os.open(_tmp0, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(_fd0, "w", encoding="utf-8") as _f0:
+                        json.dump(default_conf, _f0, indent=4, ensure_ascii=False)
+                    _chmod_600(_tmp0)
+                    os.replace(_tmp0, DATA_FILE)
+                    _chmod_600(DATA_FILE)
+                    _DATA_MEM_CACHE = copy.deepcopy(default_conf)
+                    _DATA_MEM_MTIME = os.path.getmtime(DATA_FILE)
+                except Exception as _e0:
+                    write_log(f"Bootstrap save failed: {_e0}")
+                return copy.deepcopy(default_conf)
         try:
+            cur_mtime = os.path.getmtime(DATA_FILE)
+            if _DATA_MEM_CACHE is not None and cur_mtime == _DATA_MEM_MTIME:
+                return copy.deepcopy(_DATA_MEM_CACHE)
             with open(DATA_FILE, 'r', encoding='utf-8') as f:
                 d = json.load(f)
-                if "config" not in d: d["config"] = default_conf["config"]
+                if "config" not in d: d["config"] = copy.deepcopy(default_conf["config"])
                 if "ips" not in d: d["ips"] = default_conf["ips"]
                 if "singbox_tpl" not in d: d["singbox_tpl"] = default_conf["singbox_tpl"]
                 if "clash_tpl" not in d: d["clash_tpl"] = default_conf["clash_tpl"]
                 if "cached_probe_nodes" not in d: d["cached_probe_nodes"] = []
                 if "web_password" not in d["config"]: d["config"]["web_password"] = WEB_PASSWORD
+                if not d["config"].get("sub_token"): d["config"]["sub_token"] = secrets.token_urlsafe(24)
                 if "login_path" not in d["config"]: d["config"]["login_path"] = LOGIN_PATH
                 if "stealth_mode" not in d["config"]: d["config"]["stealth_mode"] = False
                 if "argo_80" not in d["config"]: d["config"]["argo_80"] = False
@@ -288,37 +378,51 @@ def load_data():
                 if "nezha_url" not in d["config"]: d["config"]["nezha_url"] = d["config"]["probe_url"]
                 if "nezha_token" not in d["config"]: d["config"]["nezha_token"] = d["config"]["probe_token"]
                 
-                # 自动清理历史遗留的 24TB 虚假 subconverter 流量占位数据
+                # 自动清理历史遗留的 24TB 虚假 subconverter 流量占位数据 (绝不按剩余 267/270 天误杀真实订阅)
                 for sub in d.get('remote_subs', []):
                     inf = sub.get('info')
                     if isinstance(inf, dict):
                         tot = str(inf.get('total', ''))
-                        exp = str(inf.get('expire', ''))
-                        if '24576' in tot or '26388' in tot or '270' in exp or '267' in exp:
+                        if '24576' in tot or '26388' in tot:
                             sub['info'] = None
+                _DATA_MEM_CACHE = copy.deepcopy(d)
+                _DATA_MEM_MTIME = cur_mtime
                 return d
         except Exception as e:
             write_log(f"Load Error: {e}")
             if os.path.exists(BACKUP_FILE):
-                try: shutil.copy2(BACKUP_FILE, DATA_FILE); return json.load(open(DATA_FILE))
+                try:
+                    shutil.copy2(BACKUP_FILE, DATA_FILE)
+                    _chmod_600(DATA_FILE)
+                    with open(DATA_FILE, 'r', encoding='utf-8') as bf:
+                        return json.load(bf)
                 except: pass
-            return default_conf
+            return copy.deepcopy(default_conf)
 
 def save_data(data):
+    global _DATA_MEM_CACHE, _DATA_MEM_MTIME
     with DATA_LOCK:
         try:
-            if os.path.exists(DATA_FILE): shutil.copy2(DATA_FILE, BACKUP_FILE)
+            if os.path.exists(DATA_FILE):
+                shutil.copy2(DATA_FILE, BACKUP_FILE)
+                _chmod_600(BACKUP_FILE)
             tmp = DATA_FILE + ".tmp"
-            with open(tmp, 'w', encoding='utf-8') as f:
+            _fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(_fd, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=4, ensure_ascii=False)
                 f.flush(); os.fsync(f.fileno())
+            _chmod_600(tmp)
             os.replace(tmp, DATA_FILE)
+            _chmod_600(DATA_FILE)
+            _DATA_MEM_CACHE = copy.deepcopy(data)
+            _DATA_MEM_MTIME = os.path.getmtime(DATA_FILE)
         except Exception as e: write_log(f"Save Error: {e}")
 
 def get_secret_key():
     key_file = os.path.join(DATA_DIR, ".secret_key")
     if os.path.exists(key_file):
         try:
+            _chmod_600(key_file)
             with open(key_file, "r", encoding="utf-8") as f:
                 k = f.read().strip()
                 if k: return k
@@ -328,6 +432,7 @@ def get_secret_key():
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(key_file, "w", encoding="utf-8") as f:
             f.write(k)
+        _chmod_600(key_file)
     except Exception: pass
     return k
 
@@ -336,9 +441,21 @@ SECRET_KEY = get_secret_key()
 FAILED_ATTEMPTS = {}
 FAILED_LOCKS = {}
 RATE_LIMIT_LOCK = threading.Lock()
+TRUST_PROXY = os.environ.get("TRUST_PROXY", "").strip().lower() in ("1", "true", "yes")
+ECOSYSTEM_TOKEN_PATHS = {
+    '/api/push_nodes',
+    '/api/delete_pushed_nodes',
+    '/api/sources',
+    '/api/ecosystem/sync_config',
+    '/api/ecosystem/health_sync',
+}
 
 def get_client_ip():
-    return request.headers.get('X-Forwarded-For', request.remote_addr).split(',')[0].strip()
+    if TRUST_PROXY:
+        xff = request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
+        if xff:
+            return xff
+    return (request.remote_addr or '0.0.0.0').strip()
 
 def check_ip_rate_limit(ip):
     now = time.time()
@@ -355,6 +472,14 @@ def check_ip_rate_limit(ip):
 def record_failed_attempt(ip):
     now = time.time()
     with RATE_LIMIT_LOCK:
+        if len(FAILED_ATTEMPTS) > 2048:
+            for k in [k for k, v in FAILED_ATTEMPTS.items() if not v or now - v[-1] >= 60]:
+                FAILED_ATTEMPTS.pop(k, None)
+            if len(FAILED_ATTEMPTS) > 2048:
+                FAILED_ATTEMPTS.clear()
+        if len(FAILED_LOCKS) > 2048:
+            for k in [k for k, exp in FAILED_LOCKS.items() if now >= exp]:
+                FAILED_LOCKS.pop(k, None)
         attempts = [t for t in FAILED_ATTEMPTS.get(ip, []) if now - t < 60]
         attempts.append(now)
         FAILED_ATTEMPTS[ip] = attempts
@@ -409,52 +534,66 @@ def verify_auth_token(token, password):
     current_hash = hashlib.sha256(password.encode('utf-8')).hexdigest()[:16]
     return hmac.compare_digest(pwd_hash, current_hash)
 
-def is_authenticated():
+def _const_in_keys(candidate, keys):
+    if not candidate:
+        return False
+    return any(hmac.compare_digest(str(candidate), str(k)) for k in keys if k)
+
+
+def is_authenticated(allow_push_token=False):
+    """
+    管理员鉴权：默认仅接受当前生效的管理员密码 expected_pwd（改密后启动环境变量 WEB_PASSWORD 立即作废）；
+    仅在 allow_push_token=True（节点推送与生态同步接口）时额外允许 sub_token。
+    """
     expected_pwd = get_current_password()
     d = load_data()
-    sub_token = d.get('config', {}).get('sub_token') or expected_pwd
-    valid_keys = {k for k in [expected_pwd, sub_token, WEB_PASSWORD] if k}
+    sub_token = d.get('config', {}).get('sub_token') or ''
+    valid_keys = [expected_pwd]
+    if allow_push_token and sub_token and sub_token != expected_pwd:
+        valid_keys.append(sub_token)
 
-    # 1. Cookie 鉴权: 优先使用 HMAC 签名 Session Token，向下兼容历史明文 Cookie
+    # 1. Cookie 鉴权: 仅使用 HMAC 签名 Session Token
     cookie_session = request.cookies.get('auth_session')
-    if cookie_session and (verify_auth_token(cookie_session, expected_pwd) or (sub_token and verify_auth_token(cookie_session, sub_token))):
-        return True
-    cookie_auth = request.cookies.get('auth')
-    if cookie_auth and cookie_auth in valid_keys:
-        return True
+    if cookie_session:
+        if verify_auth_token(cookie_session, expected_pwd):
+            return True
+        if allow_push_token and sub_token and verify_auth_token(cookie_session, sub_token):
+            return True
 
     # 2. Authorization Header (Bearer <token> 或直接 <token>)
     auth_header = request.headers.get('Authorization', '').strip()
     if auth_header:
         token = auth_header[7:].strip() if auth_header.lower().startswith('bearer ') else auth_header
         if token:
-            if token in valid_keys:
+            if _const_in_keys(token, valid_keys):
                 return True
             if verify_auth_token(token, expected_pwd):
                 return True
 
     # 3. 自定义 Header
     custom_key = request.headers.get('X-API-Key', '').strip() or request.headers.get('X-Token', '').strip()
-    if custom_key and custom_key in valid_keys:
+    if custom_key and _const_in_keys(custom_key, valid_keys):
         return True
 
     # 4. URL Query 参数 (?token=... 或 ?password=...)
-    query_token = (request.args.get('token') or request.args.get('password') or '').strip()
-    if query_token and query_token in valid_keys:
+    query_token = (request.args.get('token') or '').strip()
+    if query_token and _const_in_keys(query_token, valid_keys):
         return True
 
-    # 5. POST JSON / Form 中的 token
-    if request.is_json:
-        try:
-            req_data = request.get_json(silent=True) or {}
-            body_token = str(req_data.get('token') or req_data.get('password') or '').strip()
-            if body_token and body_token in valid_keys:
+    # 5. POST JSON / Form 中的 token (仅允许生态推送接口从 Body 读 token)
+    if allow_push_token:
+        if request.is_json:
+            try:
+                req_data = request.get_json(silent=True) or {}
+                body_token = str(req_data.get('token') or '').strip()
+                if body_token and _const_in_keys(body_token, valid_keys):
+                    return True
+            except Exception:
+                pass
+        elif request.form:
+            form_token = (request.form.get('token') or '').strip()
+            if form_token and _const_in_keys(form_token, valid_keys):
                 return True
-        except: pass
-    elif request.form:
-        form_token = (request.form.get('token') or request.form.get('password') or '').strip()
-        if form_token and form_token in valid_keys:
-            return True
 
     return False
 
@@ -679,12 +818,21 @@ def join_ports_spec(parts):
 
 async def resolve_domain_to_ip(domain):
     if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", domain): return domain
-    if domain in DOMAIN_CACHE: return DOMAIN_CACHE[domain]
+    with CACHE_LOCK:
+        if domain in DOMAIN_CACHE:
+            return DOMAIN_CACHE[domain]
     if not aiohttp: return None
     try:
+        doh_base = (load_data().get('custom_doh') or '').strip() or "https://dns.google/resolve"
+        sep = '&' if '?' in doh_base else '?'
+        doh_url = f"{doh_base}{sep}name={urllib.parse.quote(domain)}&type=A"
         async with aiohttp.ClientSession() as s:
-            async with s.get(f"https://dns.google/resolve?name={domain}&type=A", timeout=3) as r:
-                js = await r.json(); ip = js['Answer'][0]['data']; DOMAIN_CACHE[domain] = ip; return ip
+            async with s.get(doh_url, headers={"Accept": "application/dns-json"}, timeout=3) as r:
+                js = await r.json()
+                ip = js['Answer'][0]['data']
+                with CACHE_LOCK:
+                    DOMAIN_CACHE[domain] = ip
+                return ip
     except: pass
     return None
 
@@ -2134,6 +2282,12 @@ def fetch_cf_ips(user_input):
     target_url = user_input
     if not user_input.startswith('http'):
         target_url = f"https://{user_input}/sub?host=speed.cloudflare.com&uuid=00000000-0000-0000-0000-000000000000"
+
+    parsed_tu = urllib.parse.urlparse(target_url)
+    if parsed_tu.scheme not in ('http', 'https') or not parsed_tu.hostname:
+        return False, "API 地址协议非法（仅支持 http/https）", []
+    if _is_disallowed_target_host(parsed_tu.hostname):
+        return False, "禁止请求内网、回环或云元数据地址", []
         
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -2479,11 +2633,12 @@ def update_ips_with_separator(current_text, new_ips_list):
 
 def run_sync_thread(include_ip_fetch=True): 
     global IS_SYNCING
-    if IS_SYNCING:
-        write_log("Sync skipped: already running")
-        return
-    try:
+    with SYNC_LOCK:
+        if IS_SYNCING:
+            write_log("Sync skipped: already running")
+            return
         IS_SYNCING = True
+    try:
         d = load_data()
         
         # 1. 如果配置了测速 API 地址，先行抓取并自动追加 IP 库
@@ -2493,8 +2648,10 @@ def run_sync_thread(include_ip_fetch=True):
                 write_log(f"Auto Fetching CF IPs from: {api_url}")
                 ok, msg, extracted = fetch_cf_ips(api_url)
                 if ok and extracted:
-                    d['ips'] = update_ips_with_separator(d.get('ips', ''), extracted)
-                    save_data(d)
+                    with DATA_LOCK:
+                        d_cur = load_data()
+                        d_cur['ips'] = update_ips_with_separator(d_cur.get('ips', ''), extracted)
+                        save_data(d_cur)
                     write_log(f"CF IP Auto-Updated: {len(extracted)} IPs")
                 else:
                     write_log(f"CF IP Auto-Fetch Failed: {msg}")
@@ -2504,7 +2661,8 @@ def run_sync_thread(include_ip_fetch=True):
     except Exception as e:
         write_log(f"Sync Thread Error: {e}")
     finally:
-        IS_SYNCING = False
+        with SYNC_LOCK:
+            IS_SYNCING = False
 
 def auto_sync_task():
     global IS_SYNCING
@@ -2528,7 +2686,7 @@ threading.Thread(target=auto_sync_task, daemon=True).start()
 @app.before_request
 def require_auth():
     # 静态资源与浏览器图标始终放行
-    if request.path.startswith('/static') or request.path == '/favicon.ico':
+    if request.path.startswith('/static') or request.path in ('/favicon.ico', '/theme-aurora.css'):
         return None
 
     cur_login_path = '/' + get_login_path()
@@ -2564,14 +2722,33 @@ def require_auth():
     if request.path == '/sub' or request.path.startswith('/sub?') or request.path.startswith('/sub/'):
         return None
 
+    allow_push_tok = request.path in ECOSYSTEM_TOKEN_PATHS
+    has_explicit_cred = bool(
+        request.headers.get('Authorization')
+        or request.headers.get('X-API-Key')
+        or request.headers.get('X-Token')
+        or request.args.get('token')
+        or request.args.get('password')
+    )
+    if has_explicit_cred:
+        ip = get_client_ip()
+        allowed, err_msg = check_ip_rate_limit(ip)
+        if not allowed:
+            if request.path.startswith('/api/'):
+                return jsonify({"status": "error", "msg": err_msg}), 429
+            return "429 Too Many Requests", 429
+
     # 已登录用户鉴权
-    if is_authenticated():
+    if is_authenticated(allow_push_token=allow_push_tok):
         # 若已启用专属私密入口，历史 /login 或 /admin_login 必须返回 404，不跳转
         if request.path == '/login' and cur_login_path != '/login':
             return "404 Not Found", 404
         if request.path == f'/{LOGIN_PATH}' and cur_login_path != f'/{LOGIN_PATH}':
             return "404 Not Found", 404
         return None
+
+    if has_explicit_cred:
+        record_failed_attempt(get_client_ip())
 
     # 未授权访问 API 直接返回 401 JSON，防止端口扫描器和未授权用户获取数据
     if request.path.startswith('/api/'):
@@ -2679,10 +2856,11 @@ def api_change_password():
 
     d = load_data()
     d.setdefault('config', {})['web_password'] = new_pwd
+    d['config']['sub_token'] = secrets.token_urlsafe(24)
     save_data(d)
 
     new_token = create_auth_token(new_pwd)
-    resp = make_response(jsonify({"status": "success", "msg": "管理员密码修改成功！"}))
+    resp = make_response(jsonify({"status": "success", "msg": "管理员密码修改成功！", "sub_token": d['config']['sub_token']}))
     resp.set_cookie('auth_session', new_token, max_age=86400 * 30, httponly=True, samesite='Lax')
     resp.delete_cookie('auth')
     return resp
@@ -2710,6 +2888,7 @@ def api_update_security():
         if len(new_pwd) < 5:
             return jsonify({"status": "error", "msg": "新密码长度不能少于 5 个字符"}), 400
         cfg['web_password'] = new_pwd
+        cfg['sub_token'] = secrets.token_urlsafe(24)
         current_pwd = new_pwd
         new_token = create_auth_token(new_pwd)
 
@@ -2766,87 +2945,88 @@ def api_status():
 
 @app.route('/save', methods=['POST'])
 def save():
-    d = load_data()
-    d['ips'] = request.form.get('ips', '')
-    d['cf_api_url'] = request.form.get('cf_api_url', '')
-    d['max_ips_per_node'] = int(request.form.get('max_ips_per_node', 0))
-    d['clash_tpl'] = request.form.get('clash_tpl', 'proxies:\n#PLACEHOLDER#')
-    d['singbox_tpl'] = request.form.get('singbox_tpl', DEFAULT_SINGBOX_TPL)
-    d['config']['interval'] = int(request.form.get('cfg_interval', 14400))
-    d['config']['threads'] = int(request.form.get('cfg_threads', 8))
-    d['config']['timeout'] = int(request.form.get('cfg_timeout', 20))
-    d['config']['ua'] = request.form.get('cfg_ua', 'v2rayNG/1.8.5')
-    d['config']['sub_token'] = request.form.get('cfg_sub_token', '').strip() or get_current_password()
-    d['config']['custom_groups'] = request.form.get('cfg_custom_groups', '').replace('，', ',')
-    d['config']['probe_type'] = request.form.get('cfg_probe_type', 'komari').strip()
-    d['config']['probe_url'] = request.form.get('cfg_probe_url', '').strip() or request.form.get('cfg_nezha_url', '').strip()
-    d['config']['probe_token'] = request.form.get('cfg_probe_token', '').strip() or request.form.get('cfg_nezha_token', '').strip()
-    d['config']['nezha_url'] = d['config']['probe_url']
-    d['config']['nezha_token'] = d['config']['probe_token']
+    with DATA_LOCK:
+        d = load_data()
+        d['ips'] = request.form.get('ips', '')
+        d['cf_api_url'] = request.form.get('cf_api_url', '')
+        d['max_ips_per_node'] = int(request.form.get('max_ips_per_node', 0))
+        d['clash_tpl'] = request.form.get('clash_tpl', 'proxies:\n#PLACEHOLDER#')
+        d['singbox_tpl'] = request.form.get('singbox_tpl', DEFAULT_SINGBOX_TPL)
+        d['config']['interval'] = int(request.form.get('cfg_interval', 14400))
+        d['config']['threads'] = int(request.form.get('cfg_threads', 8))
+        d['config']['timeout'] = int(request.form.get('cfg_timeout', 20))
+        d['config']['ua'] = request.form.get('cfg_ua', 'v2rayNG/1.8.5')
+        _st_in = request.form.get('cfg_sub_token', '').strip()
+        d['config']['sub_token'] = _st_in or d['config'].get('sub_token') or secrets.token_urlsafe(24)
+        d['config']['custom_groups'] = request.form.get('cfg_custom_groups', '').replace('，', ',')
+        d['config']['probe_type'] = request.form.get('cfg_probe_type', 'komari').strip()
+        d['config']['probe_url'] = request.form.get('cfg_probe_url', '').strip() or request.form.get('cfg_nezha_url', '').strip()
+        d['config']['probe_token'] = request.form.get('cfg_probe_token', '').strip() or request.form.get('cfg_nezha_token', '').strip()
+        d['config']['nezha_url'] = d['config']['probe_url']
+        d['config']['nezha_token'] = d['config']['probe_token']
 
-    # 新增安全设置保存
-    login_path_input = request.form.get('cfg_login_path', '').strip().lstrip('/')
-    clean_lp = re.sub(r'[^a-zA-Z0-9_\-]', '', login_path_input)
-    if clean_lp:
-        d['config']['login_path'] = clean_lp
+        # 新增安全设置保存
+        login_path_input = request.form.get('cfg_login_path', '').strip().lstrip('/')
+        clean_lp = re.sub(r'[^a-zA-Z0-9_\-]', '', login_path_input)
+        if clean_lp:
+            d['config']['login_path'] = clean_lp
 
-    d['config']['stealth_mode'] = (request.form.get('cfg_stealth_mode') == '1' or str(request.form.get('cfg_stealth_mode', '')).lower() in ('true', 'yes', 'on'))
-    d['config']['argo_80'] = (request.form.get('cfg_argo_80') == '1' or str(request.form.get('cfg_argo_80', '')).lower() in ('true', 'yes', 'on'))
-    if 'cfg_cluster_panel_url' in request.form:
-        d['config']['cluster_panel_url'] = request.form.get('cfg_cluster_panel_url', '').strip().rstrip('/')
+        d['config']['stealth_mode'] = (request.form.get('cfg_stealth_mode') == '1' or str(request.form.get('cfg_stealth_mode', '')).lower() in ('true', 'yes', 'on'))
+        d['config']['argo_80'] = (request.form.get('cfg_argo_80') == '1' or str(request.form.get('cfg_argo_80', '')).lower() in ('true', 'yes', 'on'))
+        if 'cfg_cluster_panel_url' in request.form:
+            d['config']['cluster_panel_url'] = request.form.get('cfg_cluster_panel_url', '').strip().rstrip('/')
 
-    new_web_password = request.form.get('cfg_web_password', '').strip()
-    if new_web_password:
-        d['config']['web_password'] = new_web_password
-        
-    urls = request.form.getlist('sub_urls[]')
-    tags = request.form.getlist('sub_tags[]')
-    enables = request.form.getlist('sub_enables[]')
-    quotas = request.form.getlist('sub_quotas[]')
-    probe_ids = request.form.getlist('sub_probe_ids[]')
-    if not probe_ids:
-        probe_ids = request.form.getlist('sub_nezha_ids[]')
-
-    old_subs_by_tag = {str(s.get('tag', '')).strip(): s for s in d.get('remote_subs', []) if isinstance(s, dict) and s.get('tag')}
-    new_subs = []
-    for i, u in enumerate(urls):
-        if u.strip():
-            tag_val = tags[i].strip() if i < len(tags) else ""
-            old_sub = old_subs_by_tag.get(tag_val) or (d['remote_subs'][i] if i < len(d['remote_subs']) else {})
-            old_info = old_sub.get('info') if isinstance(old_sub, dict) else None
-            if isinstance(old_info, dict):
-                tot = str(old_info.get('total', ''))
-                exp = str(old_info.get('expire', ''))
-                if '24576' in tot or '26388' in tot or '270' in exp or '267' in exp:
-                    old_info = None
-            is_enabled = (enables[i] == '1') if i < len(enables) else True
-            q_val = 0
-            if i < len(quotas) and quotas[i].strip():
-                try: q_val = float(quotas[i].strip())
-                except: q_val = 0
-            pid_val = probe_ids[i].strip() if i < len(probe_ids) else ""
-            if pid_val.lower() in ('__none__', 'none', 'off', 'disable', 'disabled'):
-                pid_val = '__none__'
-                if isinstance(old_info, dict) and old_info.get('matched_probe'):
-                    old_info = None
+        new_web_password = request.form.get('cfg_web_password', '').strip()
+        if new_web_password:
+            d['config']['web_password'] = new_web_password
             
-            sub_entry = {
-                "url": u.strip(),
-                "tag": tag_val,
-                "enabled": is_enabled,
-                "quota_gb": q_val,
-                "probe_id": pid_val,
-                "nezha_id": pid_val,
-                "info": old_info
-            }
-            if isinstance(old_sub, dict):
-                for keep_k in ('vps_meta', 'vps_health', 'expire', 'nodes_json'):
-                    if old_sub.get(keep_k) is not None:
-                        sub_entry[keep_k] = old_sub[keep_k]
-            new_subs.append(sub_entry)
-    d['remote_subs'] = new_subs
-    save_data(d)
-    threading.Thread(target=run_sync_thread, kwargs={"include_ip_fetch": True}).start()
+        urls = request.form.getlist('sub_urls[]')
+        tags = request.form.getlist('sub_tags[]')
+        enables = request.form.getlist('sub_enables[]')
+        quotas = request.form.getlist('sub_quotas[]')
+        probe_ids = request.form.getlist('sub_probe_ids[]')
+        if not probe_ids:
+            probe_ids = request.form.getlist('sub_nezha_ids[]')
+
+        old_subs_by_tag = {str(s.get('tag', '')).strip(): s for s in d.get('remote_subs', []) if isinstance(s, dict) and s.get('tag')}
+        new_subs = []
+        for i, u in enumerate(urls):
+            if u.strip():
+                tag_val = tags[i].strip() if i < len(tags) else ""
+                old_sub = old_subs_by_tag.get(tag_val) or (d['remote_subs'][i] if i < len(d['remote_subs']) else {})
+                old_info = old_sub.get('info') if isinstance(old_sub, dict) else None
+                if isinstance(old_info, dict):
+                    tot = str(old_info.get('total', ''))
+                    if '24576' in tot or '26388' in tot:
+                        old_info = None
+                is_enabled = (enables[i] == '1') if i < len(enables) else True
+                q_val = 0
+                if i < len(quotas) and quotas[i].strip():
+                    try: q_val = float(quotas[i].strip())
+                    except: q_val = 0
+                pid_val = probe_ids[i].strip() if i < len(probe_ids) else ""
+                if pid_val.lower() in ('__none__', 'none', 'off', 'disable', 'disabled'):
+                    pid_val = '__none__'
+                    if isinstance(old_info, dict) and old_info.get('matched_probe'):
+                        old_info = None
+                
+                sub_entry = {
+                    "url": u.strip(),
+                    "tag": tag_val,
+                    "enabled": is_enabled,
+                    "quota_gb": q_val,
+                    "probe_id": pid_val,
+                    "nezha_id": pid_val,
+                    "info": old_info
+                }
+                if isinstance(old_sub, dict):
+                    for keep_k in ('vps_meta', 'vps_health', 'expire', 'nodes_json'):
+                        if old_sub.get(keep_k) is not None:
+                            sub_entry[keep_k] = old_sub[keep_k]
+                new_subs.append(sub_entry)
+        d['remote_subs'] = new_subs
+        save_data(d)
+    threading.Thread(target=run_sync_thread, kwargs={"include_ip_fetch": True}, daemon=True).start()
     
     resp = make_response(redirect('/?status=saved'))
     if new_web_password:
@@ -2902,7 +3082,7 @@ def api_parse_csv_ips():
 @app.route('/api/push_nodes', methods=['POST'])
 def api_push_nodes():
     try:
-        if not is_authenticated():
+        if not is_authenticated(allow_push_token=True):
             return jsonify({"status": "error", "msg": "未授权访问，请提供正确的 Token 或密码"}), 401
         
         data_payload = request.get_json(silent=True) if request.is_json else (request.form or {})
@@ -2939,133 +3119,134 @@ def api_push_nodes():
         if not sources_input:
             return jsonify({"status": "error", "msg": "缺少必要参数: tag/nodes 或 sources 列表"}), 400
 
-        d = load_data()
-        subs = d.get('remote_subs', [])
-        processed_tags = []
-        items_to_insert = []
-        
-        for s_item in sources_input:
-            tag = str(s_item.get('tag', '')).strip()
-            raw_nodes = s_item.get('nodes', '')
-            raw_nodes_json = s_item.get('nodes_json')
-            if not tag or (not raw_nodes and not (isinstance(raw_nodes_json, list) and raw_nodes_json)):
-                continue
-                
-            if isinstance(raw_nodes, list):
-                nodes_list = [str(x).strip() for x in raw_nodes if str(x).strip()]
-                nodes_str = "\n".join(nodes_list)
-            else:
-                nodes_str = str(raw_nodes or '').strip()
-                nodes_list = [x.strip() for x in nodes_str.splitlines() if x.strip()]
-            valid_json_nodes = [x for x in raw_nodes_json if isinstance(x, dict) and x.get('type')] if isinstance(raw_nodes_json, list) else []
-            if not nodes_str and not valid_json_nodes:
-                continue
-
-            # 仅在传输层包含 ws/grpc/xhttp/splithttp 时才允许启发式判定为 Argo/优选节点
-            parsed_preview = parse_uri_list(nodes_list) + valid_json_nodes
-            has_cf_transport = any(
-                isinstance(pn, dict) and pn.get('type') in ('vless', 'vmess', 'trojan') and pn.get('network') in ('ws', 'grpc', 'xhttp', 'splithttp') and not pn.get('reality')
-                for pn in parsed_preview
-            )
-            is_argo = has_cf_transport and (('argo' in tag.lower()) or ('优选' in tag) or ('argo' in nodes_str.lower()) or ('xhttp' in nodes_str.lower()))
-
-            # 优选开关解析：优先显式传参；若未传，则仅对含 ws/grpc/xhttp 的 Argo 节点默认开启优选
-            item_enabled = s_item.get('enabled')
-            if item_enabled is not None:
-                if isinstance(item_enabled, str):
-                    item_enabled = item_enabled.lower() in ('1', 'true', 'yes')
-                else:
-                    item_enabled = bool(item_enabled)
-            else:
-                item_enabled = is_argo
-
-            # 提取随推送传入的三项目生态元数据 (探针 ID / 配额 / 到期日 / VPS 信息)
-            inc_probe_id = str(s_item.get('probe_id') or '').strip()
-            inc_quota = 0.0
-            try:
-                inc_quota = float(s_item.get('quota_gb') or 0)
-            except Exception:
-                inc_quota = 0.0
-            inc_expire = str(s_item.get('expire') or '').strip()
-            inc_vps_meta = s_item.get('vps_meta') if isinstance(s_item.get('vps_meta'), dict) else None
-
-            # 检查是否已存在同名订阅源
-            found_idx = -1
-            for idx, s in enumerate(subs):
-                if s.get('tag', '').strip() == tag:
-                    found_idx = idx
-                    break
+        with DATA_LOCK:
+            d = load_data()
+            subs = d.get('remote_subs', [])
+            processed_tags = []
+            items_to_insert = []
+            
+            for s_item in sources_input:
+                tag = str(s_item.get('tag', '')).strip()
+                raw_nodes = s_item.get('nodes', '')
+                raw_nodes_json = s_item.get('nodes_json')
+                if not tag or (not raw_nodes and not (isinstance(raw_nodes_json, list) and raw_nodes_json)):
+                    continue
                     
-            if found_idx >= 0:
-                existing_sub = subs.pop(found_idx)
-                if replace:
-                    existing_sub['url'] = nodes_str
-                    if valid_json_nodes:
-                        existing_sub['nodes_json'] = valid_json_nodes
-                    else:
-                        existing_sub.pop('nodes_json', None)
+                if isinstance(raw_nodes, list):
+                    nodes_list = [str(x).strip() for x in raw_nodes if str(x).strip()]
+                    nodes_str = "\n".join(nodes_list)
                 else:
-                    old_url = existing_sub.get('url', '').strip()
-                    existing_sub['url'] = f"{old_url}\n{nodes_str}".strip()
+                    nodes_str = str(raw_nodes or '').strip()
+                    nodes_list = [x.strip() for x in nodes_str.splitlines() if x.strip()]
+                valid_json_nodes = [x for x in raw_nodes_json if isinstance(x, dict) and x.get('type')] if isinstance(raw_nodes_json, list) else []
+                if not nodes_str and not valid_json_nodes:
+                    continue
+
+                # 仅在传输层包含 ws/grpc/xhttp/splithttp 时才允许启发式判定为 Argo/优选节点
+                parsed_preview = parse_uri_list(nodes_list) + valid_json_nodes
+                has_cf_transport = any(
+                    isinstance(pn, dict) and pn.get('type') in ('vless', 'vmess', 'trojan') and pn.get('network') in ('ws', 'grpc', 'xhttp', 'splithttp') and not pn.get('reality')
+                    for pn in parsed_preview
+                )
+                is_argo = has_cf_transport and (('argo' in tag.lower()) or ('优选' in tag) or ('argo' in nodes_str.lower()) or ('xhttp' in nodes_str.lower()))
+
+                # 优选开关解析：优先显式传参；若未传，则仅对含 ws/grpc/xhttp 的 Argo 节点默认开启优选
+                item_enabled = s_item.get('enabled')
+                if item_enabled is not None:
+                    if isinstance(item_enabled, str):
+                        item_enabled = item_enabled.lower() in ('1', 'true', 'yes')
+                    else:
+                        item_enabled = bool(item_enabled)
+                else:
+                    item_enabled = is_argo
+
+                # 提取随推送传入的三项目生态元数据 (探针 ID / 配额 / 到期日 / VPS 信息)
+                inc_probe_id = str(s_item.get('probe_id') or '').strip()
+                inc_quota = 0.0
+                try:
+                    inc_quota = float(s_item.get('quota_gb') or 0)
+                except Exception:
+                    inc_quota = 0.0
+                inc_expire = str(s_item.get('expire') or '').strip()
+                inc_vps_meta = s_item.get('vps_meta') if isinstance(s_item.get('vps_meta'), dict) else None
+
+                # 检查是否已存在同名订阅源
+                found_idx = -1
+                for idx, s in enumerate(subs):
+                    if s.get('tag', '').strip() == tag:
+                        found_idx = idx
+                        break
+                        
+                if found_idx >= 0:
+                    existing_sub = subs.pop(found_idx)
+                    if replace:
+                        existing_sub['url'] = nodes_str
+                        if valid_json_nodes:
+                            existing_sub['nodes_json'] = valid_json_nodes
+                        else:
+                            existing_sub.pop('nodes_json', None)
+                    else:
+                        old_url = existing_sub.get('url', '').strip()
+                        existing_sub['url'] = f"{old_url}\n{nodes_str}".strip()
+                        if valid_json_nodes:
+                            existing_sub['nodes_json'] = (existing_sub.get('nodes_json') or []) + valid_json_nodes
+                    existing_sub['enabled'] = item_enabled
+                    if inc_probe_id and existing_sub.get('probe_id') != '__none__':
+                        existing_sub['probe_id'] = inc_probe_id
+                        existing_sub['nezha_id'] = inc_probe_id
+                    if inc_quota > 0:
+                        existing_sub['quota_gb'] = inc_quota
+                    if inc_expire:
+                        existing_sub['expire'] = inc_expire
+                    if inc_vps_meta:
+                        existing_sub['vps_meta'] = inc_vps_meta
+                    items_to_insert.append(existing_sub)
+                else:
+                    new_sub = {
+                        "url": nodes_str,
+                        "tag": tag,
+                        "enabled": item_enabled,
+                        "quota_gb": inc_quota if inc_quota > 0 else 0,
+                        "probe_id": inc_probe_id,
+                        "nezha_id": inc_probe_id,
+                        "info": None
+                    }
+                    if inc_expire:
+                        new_sub['expire'] = inc_expire
+                    if inc_vps_meta:
+                        new_sub['vps_meta'] = inc_vps_meta
                     if valid_json_nodes:
-                        existing_sub['nodes_json'] = (existing_sub.get('nodes_json') or []) + valid_json_nodes
-                existing_sub['enabled'] = item_enabled
-                if inc_probe_id and existing_sub.get('probe_id') != '__none__':
-                    existing_sub['probe_id'] = inc_probe_id
-                    existing_sub['nezha_id'] = inc_probe_id
-                if inc_quota > 0:
-                    existing_sub['quota_gb'] = inc_quota
-                if inc_expire:
-                    existing_sub['expire'] = inc_expire
-                if inc_vps_meta:
-                    existing_sub['vps_meta'] = inc_vps_meta
-                items_to_insert.append(existing_sub)
-            else:
-                new_sub = {
-                    "url": nodes_str,
-                    "tag": tag,
-                    "enabled": item_enabled,
-                    "quota_gb": inc_quota if inc_quota > 0 else 0,
-                    "probe_id": inc_probe_id,
-                    "nezha_id": inc_probe_id,
-                    "info": None
-                }
-                if inc_expire:
-                    new_sub['expire'] = inc_expire
-                if inc_vps_meta:
-                    new_sub['vps_meta'] = inc_vps_meta
-                if valid_json_nodes:
-                    new_sub['nodes_json'] = valid_json_nodes
-                # 如果是 Argo 独立订阅且未显式传探针/配额，自动尝试继承同 VPS 主订阅已有的探针与配额
-                if is_argo and (not new_sub.get('probe_id') or not new_sub.get('quota_gb')):
-                    base_tag = re.sub(r'[\-_\s]*(argo|优选|本机|直连)[\-_\s]*', '', tag, flags=re.IGNORECASE).strip()
-                    for s in (items_to_insert + subs):
-                        s_tag = s.get('tag', '').strip()
-                        s_base = re.sub(r'[\-_\s]*(argo|优选|本机|直连)[\-_\s]*', '', s_tag, flags=re.IGNORECASE).strip()
-                        if s_tag == base_tag or s_tag.lower() == base_tag.lower() or (base_tag and s_base.lower() == base_tag.lower()):
-                            if not new_sub.get('probe_id') and s.get('probe_id'):
-                                new_sub['probe_id'] = s.get('probe_id')
-                                new_sub['nezha_id'] = s.get('probe_id')
-                            if not new_sub.get('quota_gb') and s.get('quota_gb'):
-                                new_sub['quota_gb'] = s.get('quota_gb')
-                            if not new_sub.get('expire') and s.get('expire'):
-                                new_sub['expire'] = s.get('expire')
-                            if s.get('info') and isinstance(s.get('info'), dict) and s.get('info').get('used') != 'VPS':
-                                new_sub['info'] = copy.deepcopy(s.get('info'))
-                            break
-                items_to_insert.append(new_sub)
-                
-            processed_tags.append(tag)
+                        new_sub['nodes_json'] = valid_json_nodes
+                    # 如果是 Argo 独立订阅且未显式传探针/配额，自动尝试继承同 VPS 主订阅已有的探针与配额
+                    if is_argo and (not new_sub.get('probe_id') or not new_sub.get('quota_gb')):
+                        base_tag = re.sub(r'[\-_\s]*(argo|优选|本机|直连)[\-_\s]*', '', tag, flags=re.IGNORECASE).strip()
+                        for s in (items_to_insert + subs):
+                            s_tag = s.get('tag', '').strip()
+                            s_base = re.sub(r'[\-_\s]*(argo|优选|本机|直连)[\-_\s]*', '', s_tag, flags=re.IGNORECASE).strip()
+                            if s_tag == base_tag or s_tag.lower() == base_tag.lower() or (base_tag and s_base.lower() == base_tag.lower()):
+                                if not new_sub.get('probe_id') and s.get('probe_id'):
+                                    new_sub['probe_id'] = s.get('probe_id')
+                                    new_sub['nezha_id'] = s.get('probe_id')
+                                if not new_sub.get('quota_gb') and s.get('quota_gb'):
+                                    new_sub['quota_gb'] = s.get('quota_gb')
+                                if not new_sub.get('expire') and s.get('expire'):
+                                    new_sub['expire'] = s.get('expire')
+                                if s.get('info') and isinstance(s.get('info'), dict) and s.get('info').get('used') != 'VPS':
+                                    new_sub['info'] = copy.deepcopy(s.get('info'))
+                                break
+                    items_to_insert.append(new_sub)
+                    
+                processed_tags.append(tag)
 
-        if not processed_tags:
-            return jsonify({"status": "error", "msg": "未提供有效的节点内容或订阅源名称"}), 400
+            if not processed_tags:
+                return jsonify({"status": "error", "msg": "未提供有效的节点内容或订阅源名称"}), 400
 
-        # 按照正向顺序置顶到 subs 最前面 (管理页面最上面)
-        for item in reversed(items_to_insert):
-            subs.insert(0, item)
+            # 按照正向顺序置顶到 subs 最前面 (管理页面最上面)
+            for item in reversed(items_to_insert):
+                subs.insert(0, item)
 
-        d['remote_subs'] = subs
-        save_data(d)
+            d['remote_subs'] = subs
+            save_data(d)
         write_log(f"API Push: 成功推送并置顶订阅源: {', '.join(processed_tags)}")
 
         if trigger_sync:
@@ -3084,7 +3265,7 @@ def api_push_nodes():
 @app.route('/api/delete_pushed_nodes', methods=['POST'])
 def api_delete_pushed_nodes():
     try:
-        if not is_authenticated():
+        if not is_authenticated(allow_push_token=True):
             return jsonify({"status": "error", "msg": "未授权访问，请提供正确的 Token 或密码"}), 401
 
         data_payload = request.get_json(silent=True) if request.is_json else (request.form or {})
@@ -3100,40 +3281,42 @@ def api_delete_pushed_nodes():
         if not tags_to_delete:
             return jsonify({"status": "error", "msg": "缺少必要参数: tag 或 tags 列表"}), 400
 
-        d = load_data()
-        subs = d.get('remote_subs', [])
-        deleted_tags = []
-        new_subs = []
-        for s in subs:
-            s_tag = s.get('tag', '').strip()
-            if s_tag in tags_to_delete:
-                deleted_tags.append(s_tag)
-            else:
-                new_subs.append(s)
+        with DATA_LOCK:
+            d = load_data()
+            subs = d.get('remote_subs', [])
+            deleted_tags = []
+            new_subs = []
+            for s in subs:
+                s_tag = s.get('tag', '').strip()
+                if s_tag in tags_to_delete:
+                    deleted_tags.append(s_tag)
+                else:
+                    new_subs.append(s)
 
-        if deleted_tags:
-            d['remote_subs'] = new_subs
-            # 同步清理缓存节点中属于这些 tag 的节点
-            cached = d.get('cached_nodes', [])
-            d['cached_nodes'] = [n for n in cached if n.get('_tag', '').strip() not in deleted_tags]
-            save_data(d)
+            if deleted_tags:
+                d['remote_subs'] = new_subs
+                # 同步清理缓存节点中属于这些 tag 的节点
+                cached = d.get('cached_nodes', [])
+                d['cached_nodes'] = [n for n in cached if n.get('_tag', '').strip() not in deleted_tags]
+                save_data(d)
             write_log(f"API Delete: 已成功注销并清理订阅源: {', '.join(deleted_tags)}")
 
             trigger_sync = data_payload.get('sync', True)
             if trigger_sync:
                 threading.Thread(target=run_sync_thread, kwargs={"include_ip_fetch": False}).start()
 
-            return jsonify({
-                "status": "success",
-                "msg": f"成功删除订阅源及关联节点【{', '.join(deleted_tags)}】",
-                "deleted": deleted_tags
-            })
-        else:
-            return jsonify({
-                "status": "success",
-                "msg": "未找到匹配的订阅源，无需删除",
-                "deleted": []
-            })
+            if deleted_tags:
+                return jsonify({
+                    "status": "success",
+                    "msg": f"成功删除订阅源及关联节点【{', '.join(deleted_tags)}】",
+                    "deleted": deleted_tags
+                })
+            else:
+                return jsonify({
+                    "status": "success",
+                    "msg": "未找到匹配的订阅源，无需删除",
+                    "deleted": []
+                })
     except Exception as e:
         write_log(f"API Delete Fatal Error: {e}")
         return jsonify({"status": "error", "msg": f"删除异常: {str(e)}"}), 500
@@ -3145,12 +3328,12 @@ def api_sync_subs():
 
 @app.route('/api/sync_single', methods=['POST'])
 def api_sync_single():
-    idx = request.json.get('index')
+    idx = (request.get_json(silent=True) or {}).get('index')
     d = load_data()
     subs = d.get('remote_subs', [])
     if idx is not None and 0 <= idx < len(subs):
-        threading.Thread(target=run_sync_thread).start()
-        return jsonify({"status": "ok", "msg": f"已触发【{subs[idx].get('tag') or '节点'}】同步"})
+        threading.Thread(target=run_sync_thread, kwargs={"include_ip_fetch": False}, daemon=True).start()
+        return jsonify({"status": "ok", "msg": f"已触发【{subs[idx].get('tag') or '节点'}】订阅刷新"})
     return jsonify({"status": "error", "msg": "未找到指定订阅"})
 
 @app.route('/api/sources', methods=['GET'])
@@ -3192,27 +3375,29 @@ def api_sources():
 def api_ecosystem_sync_config():
     """Ecosystem API: receive probe credentials & cluster panel URL from vps-cluster-manager."""
     data = request.get_json(silent=True) or {}
-    d = load_data()
-    cfg = d.setdefault('config', {})
-    changed = False
-    if data.get('probe_type'):
-        cfg['probe_type'] = str(data['probe_type']).strip().lower()
-        changed = True
-    if data.get('probe_url'):
-        purl = str(data['probe_url']).strip().rstrip('/')
-        cfg['probe_url'] = purl
-        cfg['nezha_url'] = purl
-        changed = True
-    if data.get('probe_token'):
-        ptok = str(data['probe_token']).strip()
-        cfg['probe_token'] = ptok
-        cfg['nezha_token'] = ptok
-        changed = True
-    if 'cluster_panel_url' in data and data.get('cluster_panel_url'):
-        cfg['cluster_panel_url'] = str(data['cluster_panel_url']).strip().rstrip('/')
-        changed = True
+    with DATA_LOCK:
+        d = load_data()
+        cfg = d.setdefault('config', {})
+        changed = False
+        if data.get('probe_type'):
+            cfg['probe_type'] = str(data['probe_type']).strip().lower()
+            changed = True
+        if data.get('probe_url'):
+            purl = str(data['probe_url']).strip().rstrip('/')
+            cfg['probe_url'] = purl
+            cfg['nezha_url'] = purl
+            changed = True
+        if data.get('probe_token'):
+            ptok = str(data['probe_token']).strip()
+            cfg['probe_token'] = ptok
+            cfg['nezha_token'] = ptok
+            changed = True
+        if 'cluster_panel_url' in data and data.get('cluster_panel_url'):
+            cfg['cluster_panel_url'] = str(data['cluster_panel_url']).strip().rstrip('/')
+            changed = True
+        if changed:
+            save_data(d)
     if changed:
-        save_data(d)
         write_log(f"Ecosystem Config Synced: probe={cfg.get('probe_type')} url={cfg.get('probe_url')} cluster={cfg.get('cluster_panel_url')}")
         threading.Thread(target=run_sync_thread, kwargs={"include_ip_fetch": False}, daemon=True).start()
     return jsonify({"status": "success", "msg": "生态配置已同步并触发后台探针刷新", "changed": changed})
@@ -3227,86 +3412,99 @@ def api_ecosystem_health_sync():
     if not isinstance(servers, list):
         return jsonify({"status": "error", "msg": "servers 参数无效"}), 400
 
-    d = load_data()
-    subs = d.get('remote_subs', [])
-    by_tag = {}
-    by_vps_id = {}
-    by_host = {}
-    by_name = {}
-    for s in servers:
-        if not isinstance(s, dict):
-            continue
-        for t in (s.get('tag_main'), s.get('tag_argo')):
-            if t and str(t).strip():
-                by_tag[str(t).strip().lower()] = s
-        if s.get('vps_id'):
-            by_vps_id[str(s['vps_id'])] = s
-        if s.get('host'):
-            by_host[str(s['host']).strip().lower()] = s
-        if s.get('name'):
-            by_name[str(s['name']).strip().lower()] = s
+    with DATA_LOCK:
+        d = load_data()
+        subs = d.get('remote_subs', [])
+        by_tag = {}
+        by_vps_id = {}
+        by_host = {}
+        by_name = {}
+        for s in servers:
+            if not isinstance(s, dict):
+                continue
+            for t in (s.get('tag_main'), s.get('tag_argo')):
+                if t and str(t).strip():
+                    by_tag[str(t).strip().lower()] = s
+            if s.get('vps_id'):
+                by_vps_id[str(s['vps_id'])] = s
+            if s.get('host'):
+                by_host[str(s['host']).strip().lower()] = s
+            if s.get('name'):
+                by_name[str(s['name']).strip().lower()] = s
 
-    matched = 0
-    for sub in subs:
-        if not isinstance(sub, dict):
-            continue
-        stag = str(sub.get('tag', '')).strip().lower()
-        vmeta = sub.get('vps_meta') or {}
-        srv = (
-            by_tag.get(stag)
-            or (by_vps_id.get(str(vmeta.get('vps_id'))) if vmeta.get('vps_id') else None)
-            or (by_host.get(str(vmeta.get('host', '')).strip().lower()) if vmeta.get('host') else None)
-        )
-        if not srv and stag:
-            base = re.sub(r'(本机|优选|直连|argo)$', '', stag, flags=re.IGNORECASE).strip('-_ ')
-            srv = by_name.get(base)
-        if srv:
-            matched += 1
-            sub['vps_health'] = {
-                "vps_id": srv.get('vps_id', ''),
-                "name": srv.get('name', ''),
-                "host": srv.get('host', ''),
-                "status": srv.get('status', 'idle'),
-                "singbox_running": srv.get('singbox_running'),
-                "argo_running": srv.get('argo_running'),
-                "xray_argo_running": srv.get('xray_argo_running'),
-                "argo_transport": srv.get('argo_transport', ''),
-                "latency_ms": srv.get('latency_ms'),
-                "cn_ok": srv.get('cn_ok'),
-                "cn_ms": srv.get('cn_ms'),
-                "sz_verdict": srv.get('sz_verdict', ''),
-                "expired_at": srv.get('expired_at', ''),
-                "synced_at": synced_at,
-            }
-            if srv.get('expired_at') and not sub.get('expire'):
-                sub['expire'] = srv['expired_at']
+        matched = 0
+        for sub in subs:
+            if not isinstance(sub, dict):
+                continue
+            stag = str(sub.get('tag', '')).strip().lower()
+            vmeta = sub.get('vps_meta') or {}
+            srv = (
+                by_tag.get(stag)
+                or (by_vps_id.get(str(vmeta.get('vps_id'))) if vmeta.get('vps_id') else None)
+                or (by_host.get(str(vmeta.get('host', '')).strip().lower()) if vmeta.get('host') else None)
+            )
+            if not srv and stag:
+                base = re.sub(r'(本机|优选|直连|argo)$', '', stag, flags=re.IGNORECASE).strip('-_ ')
+                srv = by_name.get(base)
+            if srv:
+                matched += 1
+                sub['vps_health'] = {
+                    "vps_id": srv.get('vps_id', ''),
+                    "name": srv.get('name', ''),
+                    "host": srv.get('host', ''),
+                    "status": srv.get('status', 'idle'),
+                    "singbox_running": srv.get('singbox_running'),
+                    "argo_running": srv.get('argo_running'),
+                    "xray_argo_running": srv.get('xray_argo_running'),
+                    "argo_transport": srv.get('argo_transport', ''),
+                    "latency_ms": srv.get('latency_ms'),
+                    "cn_ok": srv.get('cn_ok'),
+                    "cn_ms": srv.get('cn_ms'),
+                    "sz_verdict": srv.get('sz_verdict', ''),
+                    "expired_at": srv.get('expired_at', ''),
+                    "synced_at": synced_at,
+                }
+                if srv.get('expired_at') and not sub.get('expire'):
+                    sub['expire'] = srv['expired_at']
 
-    d['remote_subs'] = subs
-    d['last_health_sync'] = synced_at
-    save_data(d)
+        d['remote_subs'] = subs
+        d['last_health_sync'] = synced_at
+        save_data(d)
     return jsonify({"status": "success", "matched": matched, "total_servers": len(servers)})
 
 
 @app.route('/api/test_ips', methods=['POST'])
 def api_test_ips():
-    """Online CF Preferred IP concurrent TCP/TLS latency tester & sorter."""
+    """Online CF Preferred IP concurrent TCP/TLS latency tester & sorter (preserves IP_SEPARATOR zones & blocks SSRF)."""
     from concurrent.futures import ThreadPoolExecutor
     payload = request.get_json(silent=True) or {}
     d = load_data()
-    raw_text = payload.get('ips') if 'ips' in payload else d.get('ips', '')
+    raw_text = str(payload.get('ips') if 'ips' in payload else d.get('ips', '') or '')
     apply_save = bool(payload.get('apply', True))
     drop_dead = bool(payload.get('drop_dead', True))
     timeout_sec = min(max(float(payload.get('timeout', 2.5)), 0.8), 6.0)
 
-    lines = [x.strip() for x in str(raw_text or '').splitlines() if x.strip() and IP_SEPARATOR not in x and "#####" not in x]
-    # Deduplicate preserving order; cap at 120 IPs per run for responsiveness
-    uniq_ips = list(dict.fromkeys(lines))[:120]
+    has_sep = IP_SEPARATOR in raw_text
+    if has_sep:
+        top_raw, bot_raw = raw_text.split(IP_SEPARATOR, 1)
+    else:
+        top_raw, bot_raw = raw_text, ""
+
+    def _clean_lines(txt):
+        return [x.strip() for x in txt.splitlines() if x.strip() and IP_SEPARATOR not in x and "#####" not in x]
+
+    manual_ips = list(dict.fromkeys(_clean_lines(top_raw)))
+    auto_ips = [x for x in dict.fromkeys(_clean_lines(bot_raw)) if x not in set(manual_ips)]
+    manual_set = set(manual_ips)
+    uniq_ips = (manual_ips + auto_ips)[:120]
     if not uniq_ips:
         return jsonify({"status": "error", "msg": "优选 IP 列表为空"}), 400
 
     def probe_ip(entry):
         host, custom_port = split_host_port(entry, default_port=443)
         port = int(custom_port or 443)
+        if _is_disallowed_target_host(host):
+            return {"ip": entry, "host": host, "port": port, "ok": False, "ms": None, "err": "禁止探测内网或保留地址"}
         t0 = time.monotonic()
         try:
             with socket.create_connection((host, port), timeout=timeout_sec) as sock:
@@ -3323,12 +3521,22 @@ def api_test_ips():
 
     new_ips_text = d.get('ips', '')
     if apply_save and alive:
-        ordered = [r['ip'] for r in alive]
-        if not drop_dead:
-            ordered.extend([r['ip'] for r in dead])
-        d['ips'] = "\n".join(ordered)
-        save_data(d)
-        new_ips_text = d['ips']
+        if has_sep:
+            man_ordered = [r['ip'] for r in alive if r['ip'] in manual_set]
+            auto_ordered = [r['ip'] for r in alive if r['ip'] not in manual_set]
+            if not drop_dead:
+                man_ordered.extend([r['ip'] for r in dead if r['ip'] in manual_set])
+                auto_ordered.extend([r['ip'] for r in dead if r['ip'] not in manual_set])
+            new_ips_text = ("\n".join(man_ordered) + f"\n\n{IP_SEPARATOR}\n" + "\n".join(auto_ordered)).strip()
+        else:
+            ordered = [r['ip'] for r in alive]
+            if not drop_dead:
+                ordered.extend([r['ip'] for r in dead])
+            new_ips_text = "\n".join(ordered)
+        with DATA_LOCK:
+            d_cur = load_data()
+            d_cur['ips'] = new_ips_text
+            save_data(d_cur)
         write_log(f"Online IP Test: {len(alive)}/{len(uniq_ips)} alive, fastest {alive[0]['ip']} ({alive[0]['ms']}ms)")
 
     return jsonify({
@@ -3538,18 +3746,36 @@ def api_node_delete():
         return jsonify({"status": "ok"})
     return jsonify({"status": "error"})
 
+def _redact_data_for_export(d):
+    x = copy.deepcopy(d)
+    cfg = x.get('config') or {}
+    for k in ('web_password', 'sub_token', 'probe_token', 'nezha_token'):
+        if cfg.get(k):
+            cfg[k] = '***'
+    return x
+
+
 @app.route('/api/snapshot_dl')
 def snapshot_dl():
+    full = request.args.get('full') == '1'
+    d = load_data()
+    if not full:
+        d = _redact_data_for_export(d)
+    write_log(f"snapshot_dl full={full} ip={get_client_ip()}")
     mem = io.BytesIO()
     with zipfile.ZipFile(mem, 'w', zipfile.ZIP_DEFLATED) as zf:
-        if os.path.exists(DATA_FILE): zf.write(DATA_FILE, 'data.json')
+        zf.writestr('data.json', json.dumps(d, indent=4, ensure_ascii=False))
     mem.seek(0)
     ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     return send_file(mem, as_attachment=True, download_name=f"cf_backup_{ts}.zip", mimetype='application/zip')
 
 @app.route('/api/export_json')
 def export_json():
+    full = request.args.get('full') == '1'
     d = load_data()
+    if not full:
+        d = _redact_data_for_export(d)
+    write_log(f"export_json full={full} ip={get_client_ip()}")
     ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     resp = make_response(json.dumps(d, indent=2, ensure_ascii=False))
     resp.headers['Content-Type'] = 'application/json; charset=utf-8'
@@ -3573,12 +3799,34 @@ def snapshot_restore():
             write_log("Config restored successfully from uploaded JSON file")
             return jsonify({"status": "ok", "msg": "配置已成功从 JSON 备份文件还原！"})
         elif filename.endswith('.zip'):
+            base_dir = os.path.abspath(DATA_DIR)
+            allowed_files = {'data.json', 'domain_cache.json'}
+            max_uncompressed = 32 * 1024 * 1024
             with zipfile.ZipFile(f) as zf:
+                total_sz = sum(m.file_size for m in zf.infolist())
+                if total_sz > max_uncompressed:
+                    return jsonify({"status": "error", "msg": "压缩包解压体积超过安全上限 (32MB)"}), 400
+                restored_any = False
                 for member in zf.infolist():
-                    target_path = os.path.abspath(os.path.join(DATA_DIR, member.filename))
-                    if not target_path.startswith(os.path.abspath(DATA_DIR)):
-                        return jsonify({"status": "error", "msg": "压缩包包含非法路径"}), 400
-                    zf.extract(member, DATA_DIR)
+                    if member.is_dir():
+                        continue
+                    target_path = os.path.abspath(os.path.join(base_dir, member.filename))
+                    if os.path.commonpath([base_dir, target_path]) != base_dir:
+                        return jsonify({"status": "error", "msg": "压缩包包含非法越界路径"}), 400
+                    base_name = os.path.basename(target_path)
+                    if base_name not in allowed_files or target_path != os.path.join(base_dir, base_name):
+                        continue
+                    if base_name == 'data.json':
+                        raw_json = zf.read(member).decode('utf-8', errors='ignore')
+                        data_obj = json.loads(raw_json)
+                        if not isinstance(data_obj, dict):
+                            return jsonify({"status": "error", "msg": "压缩包内 data.json 格式无效"}), 400
+                        save_data(data_obj)
+                    else:
+                        zf.extract(member, base_dir)
+                    restored_any = True
+                if not restored_any:
+                    return jsonify({"status": "error", "msg": "压缩包内未找到有效的 data.json 配置文件"}), 400
             save_cache()
             write_log("Config restored successfully from uploaded ZIP backup")
             return jsonify({"status": "ok", "msg": "配置已成功从 ZIP 压缩包还原！"})
@@ -3599,10 +3847,16 @@ def snapshot_restore():
 
 @app.route('/sub')
 def sub():
+    ip = get_client_ip()
+    allowed, _ = check_ip_rate_limit(ip)
+    if not allowed:
+        return "Too Many Requests", 429
     d = load_data()
-    token = request.args.get('token')
-    correct_token = d.get('config', {}).get('sub_token') or get_current_password()
-    if SUB_TOKEN_CHECK and token != correct_token: return "Access Denied", 403
+    token = (request.args.get('token') or '').strip()
+    expected_pwd = get_current_password()
+    correct_token = d.get('config', {}).get('sub_token') or ''
+    if SUB_TOKEN_CHECK and not _const_in_keys(token, [correct_token]):
+        return "Access Denied", 403
     
     nodes = d.get('cached_nodes', [])
     cfg = d.get('config', {})
@@ -3641,8 +3895,20 @@ def sub():
     filter_kw = request.args.get('filter', '')
     exclude_kw = request.args.get('exclude', '')
     ipver = request.args.get('ipver', '').strip()
-    # argo_80 URL参数已废弃: 不再允许客户端URL覆盖全局开关,彻底关闭80端口优选节点
-    argo_80_on = bool(d.get('config', {}).get('argo_80', False))
+    if 'argo_80' in request.args:
+        argo_80_on = request.args.get('argo_80', '').strip().lower() in ('1', 'true', 'yes')
+    else:
+        argo_80_on = bool(d.get('config', {}).get('argo_80', False))
+
+    def _compile_multi_kw(kw_raw):
+        raw = urllib.parse.unquote(str(kw_raw or ''))
+        parts = [re.escape(p.strip()) for p in re.split(r'[|,，\s]+', raw) if p.strip()]
+        if parts:
+            write_log(f"SUB kw parsed: {parts}")
+        return re.compile('|'.join(parts), re.IGNORECASE) if parts else None
+
+    filter_re = _compile_multi_kw(filter_kw)
+    exclude_re = _compile_multi_kw(exclude_kw)
     
     final_list = []
     pool = ips
@@ -3674,8 +3940,8 @@ def sub():
         clean_name = n.get('_clean_name', '')
         search_target = f"{name} {tag} {clean_name}"
         
-        if filter_kw and not re.search(re.escape(filter_kw), search_target, re.IGNORECASE): continue
-        if exclude_kw and re.search(re.escape(exclude_kw), search_target, re.IGNORECASE): continue
+        if filter_re and not filter_re.search(search_target): continue
+        if exclude_re and exclude_re.search(search_target): continue
         
         if tag not in tag_counters: tag_counters[tag] = 1
         
@@ -3806,6 +4072,28 @@ def sub():
         headers = {'Content-Type': 'text/plain', 'Content-Disposition': f'inline; filename={filename}.txt'}
     
     return Response(resp_data, headers=headers)
+
+def _startup_security_warnings():
+    if str(WEB_PASSWORD).strip().lower() in ('', 'admin', '123456', 'password'):
+        try:
+            write_log("!!! 安全警告: WEB_PASSWORD 仍是默认值或空，请立即修改管理员密码")
+        except Exception:
+            pass
+    # 一次性迁移：旧数据里 sub_token 等于管理员密码时，轮换为独立随机 token
+    try:
+        d = load_data()
+        cfg = d.setdefault('config', {})
+        pwd = cfg.get('web_password') or WEB_PASSWORD
+        st = cfg.get('sub_token') or ''
+        if (not st) or st == pwd:
+            cfg['sub_token'] = secrets.token_urlsafe(24)
+            save_data(d)
+            write_log("已轮换 sub_token（订阅 token 不再复用管理员密码，请到面板重新复制订阅链接）")
+    except Exception:
+        pass
+
+
+_startup_security_warnings()
 
 if __name__ == '__main__':
     if not os.path.exists(DATA_DIR): os.makedirs(DATA_DIR, exist_ok=True)

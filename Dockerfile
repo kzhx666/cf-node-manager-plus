@@ -15,6 +15,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py ./app.py
+COPY aurora-theme.css ./aurora-theme.css
 COPY templates ./templates
 
 # Persisted runtime data (data.json / cache / logs / GeoIP mmdb)

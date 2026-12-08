@@ -1039,14 +1039,24 @@
         </div>
     </div>
 
-    <!-- Hero Stats Cards -->
+    <!-- Hero Stats Cards (按绑定探针去重累加，避免同台 VPS 本机+优选双源重复计入双倍流量) -->
     {% set tot_used_b = namespace(val=0) %}
     {% set tot_quota_b = namespace(val=0) %}
     {% set active_subs_cnt = namespace(val=0) %}
+    {% set seen_probes = [] %}
     {% for sub in data.remote_subs %}
         {% if sub.enabled %}{% set active_subs_cnt.val = active_subs_cnt.val + 1 %}{% endif %}
-        {% if sub.info and sub.info.used_bytes %}{% set tot_used_b.val = tot_used_b.val + sub.info.used_bytes %}{% endif %}
-        {% if sub.info and sub.info.total_bytes %}{% set tot_quota_b.val = tot_quota_b.val + sub.info.total_bytes %}{% endif %}
+        {% set p_dedup_key = (sub.info and sub.info.matched_probe) or sub.probe_id or sub.nezha_id or '' %}
+        {% if p_dedup_key and p_dedup_key not in ['__none__', 'none', 'off', 'disable', 'disabled'] %}
+            {% if p_dedup_key not in seen_probes %}
+                {% set _ = seen_probes.append(p_dedup_key) %}
+                {% if sub.info and sub.info.used_bytes %}{% set tot_used_b.val = tot_used_b.val + sub.info.used_bytes %}{% endif %}
+                {% if sub.info and sub.info.total_bytes %}{% set tot_quota_b.val = tot_quota_b.val + sub.info.total_bytes %}{% endif %}
+            {% endif %}
+        {% else %}
+            {% if sub.info and sub.info.used_bytes %}{% set tot_used_b.val = tot_used_b.val + sub.info.used_bytes %}{% endif %}
+            {% if sub.info and sub.info.total_bytes %}{% set tot_quota_b.val = tot_quota_b.val + sub.info.total_bytes %}{% endif %}
+        {% endif %}
     {% endfor %}
     {% set tot_pct = (tot_used_b.val / tot_quota_b.val * 100)|round(1) if tot_quota_b.val > 0 else 0 %}
     {% set probe_online_count = (data.cached_probe_nodes or [])|length %}
@@ -2161,8 +2171,10 @@
                 trafficPill.style.display = 'none';
             }
         } else if (probeName) {
-            const quotaTxt = (!trafficPill && quotaGb) ? ` (${quotaGb}G)` : '';
-            statusEl.innerHTML = `<span class="probe-pill-matched" title="探针节点: ${probeName}${quotaGb ? ' (配额: ' + quotaGb + 'G)' : ''}">🎯 ${probeName}${quotaTxt}</span>`;
+            const safeProbe = escapeHtml(String(probeName));
+            const safeQuota = escapeHtml(String(quotaGb || ''));
+            const quotaTxt = (!trafficPill && safeQuota) ? ` (${safeQuota}G)` : '';
+            statusEl.innerHTML = `<span class="probe-pill-matched" title="探针节点: ${safeProbe}${safeQuota ? ' (配额: ' + safeQuota + 'G)' : ''}">🎯 ${safeProbe}${quotaTxt}</span>`;
             if (trafficPill) {
                 trafficPill.style.display = '';
             }
@@ -2207,11 +2219,12 @@
         html += `<option value="__none__" ${isNoneSel ? 'selected' : ''}>🚫 不匹配探针 (纯订阅/无探针)</option>`;
 
         if (sameCountryList.length > 0) {
-            html += `<optgroup label="${subFlag} 同国家探针 (${subCountry} - 优先推荐 ${sameCountryList.length}个)">`;
+            html += `<optgroup label="${escapeHtml(subFlag)} 同国家探针 (${escapeHtml(subCountry)} - 优先推荐 ${sameCountryList.length}个)">`;
             sameCountryList.forEach(p => {
                 const isSel = (currentVal === p.name || currentVal === p.uuid);
-                const qAttr = p.limit_gb || 0;
-                html += `<option value="${p.name}" data-quota="${qAttr}" ${isSel ? 'selected' : ''}>${p.flag || subFlag} ${p.name}${p.quotaTxt ? ' (' + p.quotaTxt + ')' : ''}</option>`;
+                const qAttr = Number(p.limit_gb) || 0;
+                const safePName = escapeHtml(String(p.name || ''));
+                html += `<option value="${safePName}" data-quota="${qAttr}" ${isSel ? 'selected' : ''}>${escapeHtml(p.flag || subFlag)} ${safePName}${p.quotaTxt ? ' (' + escapeHtml(p.quotaTxt) + ')' : ''}</option>`;
             });
             html += `</optgroup>`;
         }
@@ -2221,16 +2234,18 @@
             html += `<optgroup label="${otherLabel}">`;
             otherCountryList.forEach(p => {
                 const isSel = (currentVal === p.name || currentVal === p.uuid);
-                const qAttr = p.limit_gb || 0;
-                html += `<option value="${p.name}" data-quota="${qAttr}" ${isSel ? 'selected' : ''}>${p.flag || '🌐'} ${p.name}${p.quotaTxt ? ' (' + p.quotaTxt + ')' : ''}</option>`;
+                const qAttr = Number(p.limit_gb) || 0;
+                const safePName = escapeHtml(String(p.name || ''));
+                html += `<option value="${safePName}" data-quota="${qAttr}" ${isSel ? 'selected' : ''}>${escapeHtml(p.flag || '🌐')} ${safePName}${p.quotaTxt ? ' (' + escapeHtml(p.quotaTxt) + ')' : ''}</option>`;
             });
             html += `</optgroup>`;
         }
 
         // 若当前值不在探针列表内且不是特殊选项（如用户手输的历史自定义名称/UUID），保留展示
         if (currentVal && !isNoneSel && !sameCountryList.some(p => p.name === currentVal || p.uuid === currentVal) && !otherCountryList.some(p => p.name === currentVal || p.uuid === currentVal)) {
+            const safeCur = escapeHtml(String(currentVal));
             html += `<optgroup label="📌 当前已选自定义">`;
-            html += `<option value="${currentVal}" selected>${currentVal}</option>`;
+            html += `<option value="${safeCur}" selected>${safeCur}</option>`;
             html += `</optgroup>`;
         }
 
@@ -3043,7 +3058,8 @@
                     return txt.includes(g.toLowerCase());
                 }).length;
                 let style = count === 0 ? 'opacity:0.5' : '';
-                container.innerHTML += `<div class="chip" style="${style}" onclick="selectGroup(this, '${g}', '')">🏷️ ${g} <span class="chip-count">${count}</span></div>`;
+                const encG = encodeURIComponent(g).replace(/'/g, '%27');
+                container.innerHTML += `<div class="chip" style="${style}" onclick="selectGroup(this, decodeURIComponent('${encG}'), '')">🏷️ ${escapeHtml(g)} <span class="chip-count">${count}</span></div>`;
             });
 
             const countryCounts = {};
@@ -3056,8 +3072,10 @@
                 }
             });
 
+            const encExcl = encodeURIComponent(CUSTOM_GROUPS.join('|')).replace(/'/g, '%27');
             Object.keys(countryCounts).forEach(c => {
-                container.innerHTML += `<div class="chip" onclick="selectGroup(this, '${c}', '${CUSTOM_GROUPS.join('|')}')">${c} <span class="chip-count">${countryCounts[c]}</span></div>`;
+                const encC = encodeURIComponent(c).replace(/'/g, '%27');
+                container.innerHTML += `<div class="chip" onclick="selectGroup(this, decodeURIComponent('${encC}'), decodeURIComponent('${encExcl}'))">${escapeHtml(c)} <span class="chip-count">${countryCounts[c]}</span></div>`;
             });
             updateLinks();
         });
@@ -3184,20 +3202,21 @@
             } else if (n.type === 'tuic') {
                 badgeText = 'TUIC v5';
             }
+            const safeUriEnc = n.uri ? encodeURIComponent(String(n.uri)).replace(/'/g, '%27') : '';
             tbody.innerHTML += `
                 <tr style="border-bottom: 1px solid var(--card-border);">
                     <td style="padding: 10px 14px;">
                         <div style="font-weight: 600;">${escapeHtml(n.name || '未命名节点')}</div>
                         <div style="font-size: 0.75rem; color: var(--text-muted); font-family: monospace; margin-top: 2px;">
-                            ${escapeHtml(n.server || '')}:${n.port || 443} ${n.ports ? `| 端口跳跃: ${n.ports}` : ''}
+                            ${escapeHtml(n.server || '')}:${Number(n.port) || 443} ${n.ports ? `| 端口跳跃: ${escapeHtml(String(n.ports))}` : ''}
                         </div>
                     </td>
                     <td style="padding: 10px 14px;">
-                        <span class="proto-badge ${protoClass}">${badgeText}</span>
+                        <span class="proto-badge ${protoClass}">${escapeHtml(String(badgeText))}</span>
                     </td>
                     <td style="padding: 10px 14px; text-align: right;">
                         <div style="display: flex; gap: 4px; justify-content: flex-end;">
-                            ${n.uri ? `<button type="button" class="btn btn-ghost btn-sm" onclick="copy('${escapeHtml(n.uri)}')">单链</button>` : ''}
+                            ${n.uri ? `<button type="button" class="btn btn-ghost btn-sm" onclick="copy(decodeURIComponent('${safeUriEnc}'))">单链</button>` : ''}
                             <button type="button" class="btn-icon" style="color: var(--danger);" onclick="delNode(${realIndex})">×</button>
                         </div>
                     </td>
@@ -3230,16 +3249,16 @@
     // Live Logs
     let logPaused = false;
     function fetchLog() {
-        if (logPaused) return;
+        if (logPaused || document.hidden) return;
         fetch('/api/logs').then(r => r.text()).then(t => {
             const el = document.getElementById('liveLog');
-            if (t.length !== el.innerText.length) {
+            if (el && t.length !== el.innerText.length) {
                 el.innerText = t;
                 el.scrollTop = el.scrollHeight;
             }
-        });
+        }).catch(() => {});
     }
-    setInterval(fetchLog, 3000);
+    setInterval(fetchLog, 4000);
     function toggleLog() {
         logPaused = !logPaused;
         document.getElementById('logBtn').innerText = logPaused ? '▶️ 继续刷新' : '⏸️ 暂停刷新';
@@ -3318,7 +3337,7 @@
                 if (dot) dot.style.background = "var(--success)";
             }
         }).catch(() => {});
-    }, 1000);
+    }, 3000);
 
     const OPENCLASH_FULL_TPL = `port: 7890
 socks-port: 7891

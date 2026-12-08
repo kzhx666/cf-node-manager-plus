@@ -6,8 +6,12 @@ services:
     ports:
       - "5000:5000"
     environment:
-      WEB_PASSWORD: ${WEB_PASSWORD:-admin}
+      # 安全加固：必须显式设置强密码；未设置时 compose 直接报错，避免默认口令上线
+      WEB_PASSWORD: ${WEB_PASSWORD:?请先在 .env 设置 WEB_PASSWORD（强密码）}
       TZ: ${TZ:-Asia/Shanghai}
+    # 与 Dockerfile 里的 appuser(uid 10001) 对齐；宿主机先执行：
+    #   mkdir -p data && chown -R 10001:10001 data
+    user: "10001:10001"
     volumes:
       - ./data:/app/data
     restart: unless-stopped
