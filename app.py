@@ -2575,23 +2575,9 @@ async def async_process_subs():
                     if isinstance(res, list): all_nodes.extend(res)
                     elif isinstance(res, Exception): write_log(f"Sub Error: {res}")
                 
-                unique = {}; valid_nodes = []
+                valid_nodes = []
                 for n in all_nodes:
                     if not isinstance(n, dict): continue
-                    ports_fp = ''
-                    if n.get('ports'): ports_fp = str(n.get('ports'))
-                    elif n.get('server_ports'): ports_fp = ','.join([str(x) for x in n.get('server_ports')])
-                    net_fp = n.get('network') or 'tcp'
-                    path_fp = n.get('xhttp-path') or n.get('ws-path') or n.get('grpc-name') or ''
-                    mode_fp = n.get('xhttp-mode') or ''
-                    alpn_fp = ','.join(n['alpn']) if isinstance(n.get('alpn'), (list, tuple)) else str(n.get('alpn') or '')
-                    host_fp = n.get('xhttp-host') or n.get('ws-host') or n.get('sni') or ''
-                    name_fp = n.get('name') or ''
-                    tag_fp = n.get('_tag') or ''
-                    fp = f"{n.get('type')}|{net_fp}|{mode_fp}|{alpn_fp}|{n.get('uuid','')}|{n.get('password','')}|{n.get('server')}|{n.get('port')}|{ports_fp}|{path_fp}|{host_fp}|{name_fp}|{tag_fp}"
-                    if fp not in unique: unique[fp] = n
-                
-                for n in unique.values():
                     n['_clean_name'] = await smart_identify_region(n, n.get('_tag', ''))
                     valid_nodes.append(n)
                     
